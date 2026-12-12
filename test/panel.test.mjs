@@ -1,0 +1,356 @@
+import test, { after } from "node:test"
+import assert from "node:assert/strict"
+import http from "node:http"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+import { startPanel, maskEmail, keyPreview } from "../lib/panel.mjs"
+import { remember } from "../lib/asked.mjs"
+import { findLmfpd } from "../lib/detector.mjs"
+
+const ROWS = [
+  { t: "2026-12-11T01:00:00Z", agentName: "Codex", provider: "p1", providerName: "P1", providerAccount: "alice@example.com", model: "p1/m1", req: "group/g1", served: "p1/m1", effort: "high", in: 10, out: 5, cache_read: 0, cache_write: 0, ms: 100, status: 200, cost: 0.1, priced: true, session: "s-1" },
+  { t: "2026-12-11T01:01:00Z", agentName: "Codex", providerName: "P1", providerAccount: "bob@example.com", model: "p1/m1", response_id: "resp-2", effort: "max", in: 0, out: 0, cache_read: 0, cache_write: 0, ms: 20, status: 429, err_type: "usage_limit_reached", err: "bob@example.com is out of quota", cost: 0, priced: false },
+  { t: "2026-12-11T01:02:00Z", agentName: "Claude Code", providerName: "P2", providerAccount: "", model: "p2/m2", in: 1, out: 1, cache_read: 0, cache_write: 0, ms: 50, status: 200, cost: 0, priced: false },
+]
+// /usage/requests 的汇总只剩 API Key 页在用；分析和供应商页走 /usage
+const SUMMARY = { by: { callerKey: [{ id: "k1", name: "ci", calls: 3, errors: 1, input: 11, output: 6, cost: 0.1, unpriced: 2 }] } }
+// /usage 的模型按「供应商/模型/账号」拆开，同一模型会有多条
+const zero = { reasoning: 0, cache_read: 0, cache_write: 0 }
+const USAGE = {
+  calls: 3,
+  errors: 1,
+  input: 11,
+  output: 6,
+  reasoning: 0,
+  cache_read: 0,
+  cache_write: 0,
+  unpriced: 2,
+  models: [
+    { provider: "p1", model: "p1/m1", host: "alice", calls: 1, errors: 0, input: 6, output: 3, ...zero, cost: 0.1, unpriced: 0 },
+    { provider: "p1", model: "p1/m1", host: "bob", calls: 1, errors: 1, input: 4, output: 2, ...zero, cost: 0, unpriced: 1 },
+    { provider: "p2", model: "p2/m2", host: "", calls: 1, errors: 0, input: 1, output: 1, ...zero, cost: 0, unpriced: 1 },
+  ],
+  providers: [{ id: "p1", name: "P1", calls: 2, errors: 1, cost: 0.1, unpriced: 1 }],
+}
+
+// 假 magpie 网关：明细按 offset/limit 翻页，记下收到的 Authorization
+const seen = []
+const detectionRequests = []
+const gw = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://x")
+  seen.push(req.headers.authorization)
+  const json = (body) => res.end(JSON.stringify(body))
+  if (url.pathname === "/bank/bundle.json") {
+    detectionRequests.push(url.pathname)
+    return res.writeHead(404).end("{}")
+  }
+  if (url.pathname === "/v1/chat/completions") {
+    const samples = JSON.parse(fs.readFileSync(new URL("../lib/selftest-samples.json", import.meta.url), "utf8"))
+    const content = samples.map((s) => s.text).join(", ")
+    detectionRequests.push(url.pathname)
+    req.resume()
+    res.writeHead(200, { "content-type": "text/event-stream" })
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content } }] })}\n\n`)
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`)
+    return res.end("data: [DONE]\n\n")
+  }
+  if (url.pathname === "/v1/magpie/usage") return json(USAGE)
+  if (url.pathname === "/v1/magpie/usage/requests") {
+    const offset = Number(url.searchParams.get("offset") ?? 0)
+    return json({ ...SUMMARY, total: ROWS.length, offset, rows: ROWS.slice(offset, offset + Number(url.searchParams.get("limit"))) })
+  }
+  if (url.pathname === "/v1/magpie/quotas") {
+    return json({ data: [{ provider: "claude", name: "Claude", kind: "subscription", plan: "max", user: "carol@example.com", windows: [{ name: "5h", display: "剩 40%" }] }] })
+  }
+  if (url.pathname === "/v1/magpie/accounts") {
+    return json({ data: [{ provider: "p1", providerName: "P1", kind: "account", on: true }, { provider: "p3", providerName: "P3", kind: "key", on: false }] })
+  }
+  if (url.pathname === "/v1/models") return json({ data: [{ id: "p1/m1" }, { id: "p3/m3" }] })
+  res.writeHead(404).end("{}")
+})
+await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve))
+const gwPort = gw.address().port
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-panel-"))
+// API Key 管理调用的 magpie 命令行换成假的，状态记在临时目录
+process.env.FAKE_MAGPIE_STATE = path.join(dir, "fake-magpie.json")
+const FAKE_CLI = [process.execPath, fileURLToPath(new URL("./fixtures/fake-magpie.mjs", import.meta.url))]
+const GATEWAY_KEY = "sk-test-gateway-key-1234"
+const panel = await startPanel({ port: 0, gateway: `http://127.0.0.1:${gwPort}/`, gatewayKey: GATEWAY_KEY, dir, magpie: FAKE_CLI })
+const servers = [panel.server, gw]
+after(() => {
+  for (const s of servers) {
+    s.closeAllConnections()
+    s.close()
+  }
+})
+
+// 用 http.request 而不是 fetch：要能自己设 Host 头；值为 undefined 的头不发
+function call(route, { method = "GET", headers = {}, body, target = panel } = {}) {
+  const sent = { authorization: `Bearer ${target.token}`, ...headers }
+  for (const k of Object.keys(sent)) if (sent[k] === undefined) delete sent[k]
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: target.port, path: route, method, headers: sent }, (res) => {
+      let text = ""
+      res.setEncoding("utf8")
+      res.on("data", (c) => (text += c))
+      res.on("end", () => {
+        let json = null
+        try {
+          json = JSON.parse(text)
+        } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, text, json })
+      })
+    })
+    req.on("error", reject)
+    req.end(body)
+  })
+}
+
+test("maskEmail / keyPreview：邮箱只留首字母，Key 只给前后几位", () => {
+  assert.equal(maskEmail("alice@example.com 和 b@x.io"), "a***@example.com 和 b***@x.io")
+  assert.equal(maskEmail(undefined), "")
+  assert.equal(keyPreview(GATEWAY_KEY), "sk-…1234")
+  assert.equal(keyPreview("short"), "已设置")
+  assert.equal(keyPreview(""), "")
+})
+
+test("接口：要口令、本机 Host、可信来源；沙盒 iframe 的 null 来源可以预检", async () => {
+  assert.equal((await call("/api/settings", { headers: { authorization: undefined } })).status, 401)
+  assert.equal((await call("/api/settings", { headers: { authorization: "Bearer wrong" } })).status, 401)
+  assert.equal((await call("/api/settings", { headers: { host: `evil.example:${panel.port}` } })).status, 403)
+  assert.equal((await call("/api/settings", { headers: { origin: "https://evil.example" } })).status, 403)
+  assert.equal((await call("/api/settings", { headers: { origin: "http://127.0.0.1:1" } })).status, 403)
+
+  const pre = await call("/api/overview", { method: "OPTIONS", headers: { authorization: undefined, origin: "null", "access-control-request-method": "GET" } })
+  assert.equal(pre.status, 204)
+  assert.equal(pre.headers["access-control-allow-origin"], "null")
+  assert.match(pre.headers["access-control-allow-headers"], /Authorization/)
+
+  const r = await call("/api/settings", { headers: { origin: "null" } })
+  assert.equal(r.status, 200)
+  assert.equal(r.headers["access-control-allow-origin"], "null")
+  assert.equal(r.headers["cache-control"], "no-store")
+  assert.match(r.headers.vary, /Authorization/)
+  assert.match(r.headers.vary, /Origin/)
+})
+
+test("面板页：注入口令，但不给 CORS 头，CSP 写明本机地址", async () => {
+  const r = await call("/", { headers: { authorization: undefined, origin: "null" } })
+  assert.equal(r.status, 200)
+  assert.ok(r.text.includes(panel.token))
+  assert.equal(r.headers["access-control-allow-origin"], undefined)
+  assert.match(r.headers["content-security-policy"], new RegExp(`connect-src 'self' http://127\\.0\\.0\\.1:${panel.port}`))
+  assert.equal((await call("/app.js", { headers: { authorization: undefined } })).status, 200)
+  const icon = await call("/icon.svg", { headers: { authorization: undefined } })
+  assert.equal(icon.status, 200)
+  assert.equal(icon.headers["content-type"], "image/svg+xml")
+  assert.match(icon.text, /^<svg/)
+  // 插件列表的图标（package.json 的 magpie.icon）必须和页面 logo 是同一份
+  const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+  assert.equal(Buffer.from(pkg.magpie.icon.replace("data:image/svg+xml;base64,", ""), "base64").toString(), icon.text)
+  assert.equal((await call("/../package.json", { headers: { authorization: undefined } })).status, 404)
+})
+
+test("请求事件：只给页面字段，邮箱打码，网关 Key 转发给 magpie", async () => {
+  const r = await call("/api/requests?period=7d&limit=2")
+  assert.equal(r.status, 200)
+  assert.equal(r.json.total, 3)
+  assert.equal(r.json.rows.length, 2)
+  assert.equal(r.json.rows[0].account, "a***@example.com")
+  // 请求的是路由组 → 箭头后给实际模型；没被替换的 actualModel 为空
+  assert.deepEqual([r.json.rows[0].model, r.json.rows[0].effort, r.json.rows[0].actualModel], ["group/g1", "high", "p1/m1"])
+  assert.deepEqual([r.json.rows[1].model, r.json.rows[1].actualModel], ["p1/m1", ""])
+  // 钩子没记下请求值时 effort 就是 magpie 发出的，actualEffort 为空
+  assert.equal(r.json.rows[0].actualEffort, "")
+  // 钩子记下客户端要 xhigh，magpie 实际发 max：effort 给请求值，actualEffort 给实际值
+  remember("resp-2", "xhigh")
+  const swapped = (await call("/api/requests?period=7d&limit=2")).json.rows[1]
+  assert.deepEqual([swapped.effort, swapped.actualEffort, swapped.actualModel], ["xhigh", "max", ""])
+  assert.equal("session" in r.json.rows[0], false)
+  assert.ok(!r.text.includes("alice@"))
+  assert.ok(seen.includes(`Bearer ${GATEWAY_KEY}`))
+  assert.equal((await call("/api/requests?period=1y")).status, 400)
+  assert.equal((await call("/api/requests?limit=999")).status, 400)
+})
+
+test("错误事件：翻页筛出失败请求，报错里的邮箱打码", async () => {
+  const r = await call("/api/errors?period=today")
+  assert.equal(r.status, 200)
+  assert.deepEqual([r.json.total, r.json.scanned, r.json.rows.length], [3, 3, 1])
+  assert.equal(r.json.rows[0].errType, "usage_limit_reached")
+  assert.equal(r.json.rows[0].err, "b***@example.com is out of quota")
+})
+
+test("API Key、认证文件和 AI 供应商", async () => {
+  const keys = await call("/api/keys")
+  // magpie 里还没有 Key：k1 的调用归到「其他调用」
+  assert.deepEqual([keys.json.manageError, keys.json.keys.length], ["", 0])
+  assert.deepEqual(keys.json.other.map((k) => [k.id, k.calls]), [["k1", 3]])
+
+  const accounts = await call("/api/accounts")
+  assert.equal(accounts.json.accounts[0].user, "c***@example.com")
+  assert.equal(accounts.json.accounts[0].windows[0].display, "剩 40%")
+
+  const { providers } = (await call("/api/providers")).json
+  const p1 = providers.find((p) => p.id === "p1")
+  const p3 = providers.find((p) => p.id === "p3")
+  assert.deepEqual([p1.accounts, p1.enabled, p1.models, p1.calls], [1, 1, 1, 2])
+  assert.deepEqual([p3.keys, p3.enabled, p3.models, p3.calls], [1, 0, 1, 0])
+  // 「获取模型」：只给这个供应商的模型，带完整 id；不给 provider 报 400
+  assert.deepEqual((await call("/api/provider-models?provider=p1")).json.models.map((m) => m.id), ["p1/m1"])
+  assert.equal((await call("/api/provider-models")).status, 400)
+
+  // 指纹测试：模型 id 校验；没给检测器时如实报 409，不假装测过
+  const detect = (body) => call("/api/detect", { method: "POST", body: JSON.stringify(body) })
+  assert.equal((await detect({ model: "-x" })).status, 400)
+  assert.equal((await detect({ model: "p1/m1" })).status, 409)
+
+  // 设置页的模型列表：去掉供应商前缀，和计费匹配价格用的名字一致
+  assert.deepEqual((await call("/api/models")).json.models, [{ id: "m1", name: "m1" }, { id: "m3", name: "m3" }])
+})
+
+test("供应商指纹检测：后台检查参考库，更新失败不阻塞本地评分", async () => {
+  const gateway = `http://127.0.0.1:${gwPort}`
+  const target = await startPanel({ port: 0, gateway, dir, lmfpd: findLmfpd(import.meta.dirname), magpie: FAKE_CLI })
+  servers.push(target.server)
+  const old = process.env.MITOK_DATA_SOURCES
+  process.env.MITOK_DATA_SOURCES = gateway + "/bank/"
+  try {
+    const result = await call("/api/detect", { target, method: "POST", body: JSON.stringify({ model: "p1/m1" }) })
+    assert.equal(result.status, 200, result.text)
+    assert.equal(result.json.ranking.length, 3)
+    assert.equal(detectionRequests.filter((url) => url === "/v1/chat/completions").length, 3)
+    assert.equal(detectionRequests.filter((url) => url === "/bank/bundle.json").length, 1)
+  } finally {
+    if (old === undefined) delete process.env.MITOK_DATA_SOURCES
+    else process.env.MITOK_DATA_SOURCES = old
+  }
+})
+
+test("API Key 管理：经 magpie 命令行新建、设额度/并发/路由、重置、备注、删除", async () => {
+  const send = (method, route, body) => call(route, { method, body: body === undefined ? undefined : JSON.stringify(body) })
+  const created = await send("POST", "/api/keys", { name: "ci", readOnly: true })
+  assert.equal(created.status, 200)
+  assert.match(created.json.key, /^sk-magpie-key-x+$/)
+  const find = async () => (await call("/api/keys")).json.keys.find((k) => k.name === "ci")
+  const { id } = await find()
+  for (const [route, body] of [
+    ["limit", { plan: "day", tokens: 1000, cost: 5 }],
+    ["concurrency", { n: 2 }],
+    ["routing", { models: ["cpa/*"], accounts: [] }],
+    ["note", { note: "给 CI 用" }],
+  ]) {
+    assert.equal((await send("PUT", `/api/keys/${id}/${route}`, body)).status, 200, route)
+  }
+  assert.equal((await send("POST", `/api/keys/${id}/reset`)).status, 200)
+  const k = await find()
+  assert.deepEqual([k.access, k.quota.plan, k.quota.tokens, k.quota.cost, k.concurrency, k.models, k.accounts, k.note], ["read-only", "day", 1000, 5, 2, "cpa/*", "all", "给 CI 用"])
+
+  // 参数在面板这边校验，不合法的不会传给命令行
+  assert.equal((await send("POST", "/api/keys", { name: "--help" })).status, 400)
+  assert.equal((await send("PUT", `/api/keys/${id}/limit`, { plan: "year" })).status, 400)
+  assert.equal((await send("PUT", `/api/keys/${id}/limit`, { plan: "day" })).status, 400)
+  assert.equal((await send("PUT", `/api/keys/${id}/routing`, { models: ["--all"], accounts: [] })).status, 400)
+  assert.equal((await send("PUT", "/api/keys/zz/concurrency", { n: 1 })).status, 404)
+  const calls = JSON.parse(fs.readFileSync(process.env.FAKE_MAGPIE_STATE, "utf8")).calls
+  assert.deepEqual(calls.filter((c) => c[0] === "limit"), [["limit", id, "day", "--tokens", "1000", "--cost", "5"], ["limit", id, "reset"]])
+  assert.ok(!calls.flat().some((a) => a.startsWith("-") && !["--read-only", "--tokens", "--cost"].includes(a)))
+
+  assert.equal((await send("DELETE", `/api/keys/${id}`)).status, 200)
+  assert.equal(await find(), undefined)
+})
+
+const fakeState = () => JSON.parse(fs.readFileSync(process.env.FAKE_MAGPIE_STATE, "utf8"))
+const seed = (key, failNext) => fs.writeFileSync(process.env.FAKE_MAGPIE_STATE, JSON.stringify({
+  keys: [{ id: "ab0001", name: "demo", access: "read-only", ...key }], calls: [], failNext,
+}))
+const change = (route, body) => call(`/api/keys/ab0001/${route}`, { method: "PUT", body: JSON.stringify(body) })
+
+test("额度：替换失败保留旧额度和用量，只有显式 off 才关闭", async () => {
+  seed({ limit: "80/100 tokens per day" }, "limit")
+  assert.equal((await change("limit", { plan: "week", cost: 3.5 })).status, 502)
+  assert.equal(fakeState().keys[0].limit, "80/100 tokens per day")
+  assert.equal((await change("limit", { plan: "off" })).status, 200)
+  assert.equal(fakeState().keys[0].limit, undefined)
+})
+
+test("路由：允许单项更新，双项更新失败恢复原规则", async () => {
+  const models = "lab/model-a[1M],lab/b"
+  seed({ models, accounts: "lab/!a" }, "accounts")
+  assert.equal((await change("routing", { models: ["lab/c"], accounts: ["@team"] })).status, 502)
+  const restored = fakeState().keys[0]
+  assert.deepEqual([restored.models, restored.accounts], [models, "lab/!a"])
+  assert.equal((await change("routing", { accounts: ["!@group"] })).status, 200)
+  assert.equal(fakeState().keys[0].models, models)
+  assert.equal((await change("routing", { models: [] })).status, 200)
+  const cleared = fakeState().keys[0]
+  assert.deepEqual([cleared.models, cleared.accounts], ["all", "!@group"])
+  assert.equal((await change("routing", {})).status, 400)
+})
+
+test("路由：两个同时提交的模型和账号规则按组执行，不交叉写入", async () => {
+  seed({ models: "lab/old", accounts: "@old" })
+  const updates = ["a", "b"].map((name) => change("routing", { models: ["lab/" + name], accounts: ["@" + name] }))
+  for (const result of await Promise.all(updates)) assert.equal(result.status, 200)
+  const writes = fakeState().calls.filter(([cmd]) => cmd !== "list")
+  assert.deepEqual(writes.map(([cmd]) => cmd), ["models", "accounts", "models", "accounts"])
+  for (const i of [0, 2]) assert.equal(writes[i][2].slice(4), writes[i + 1][2].slice(1))
+})
+
+test("分析与设置：未定价模型默认放行；价格表校验后保存，自定价优先", async () => {
+  let d = (await call("/api/overview")).json
+  const m2 = d.models.find((m) => m.id === "p2/m2")
+  assert.deepEqual([m2.source, m2.cost], ["unpriced", 0])
+  assert.equal(d.models.find((m) => m.id === "p1/m1").source, "partial")
+  assert.equal(d.cost, 0.1)
+
+  const put = (prices) => call("/api/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ prices }) })
+  assert.equal((await put({ m1: { input: 1 } })).status, 400)
+  assert.equal((await call("/api/settings", { method: "PUT", body: "{" })).status, 400)
+  const saved = await put({ m1: { input: 1e6, output: 1e6 } })
+  assert.equal(saved.status, 200)
+  assert.equal(saved.json.gatewayKey, "sk-…1234")
+  assert.ok(!saved.text.includes(GATEWAY_KEY))
+  assert.ok(fs.existsSync(path.join(dir, "mitok", "prices.json")))
+
+  d = (await call("/api/overview")).json
+  const m1 = d.models.find((m) => m.id === "p1/m1")
+  assert.deepEqual([m1.source, m1.cost], ["custom", 15])
+  assert.deepEqual([m1.unpricedCalls, d.unpricedCalls], [0, 1])
+  await put({ m1: { input: 0, output: 0 }, m2: { input: 0, output: 0 } })
+  assert.equal((await call("/api/overview")).json.unpricedCalls, 0)
+})
+
+test("magpie 连不上时报 502，不拿空数据冒充零用量", async () => {
+  const probe = http.createServer()
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve))
+  const dead = probe.address().port
+  await new Promise((resolve) => probe.close(resolve))
+  const down = await startPanel({ port: 0, gateway: `http://127.0.0.1:${dead}`, dir: null })
+  servers.push(down.server)
+  const r = await call("/api/overview", { target: down })
+  assert.equal(r.status, 502)
+  assert.match(r.json.error, /连不上 magpie/)
+  assert.equal((await call("/api/settings", { target: down })).json.canSave, false)
+})
+
+test("端口已是 mitok 就沿用；被别的程序占着就报错", async () => {
+  const again = await startPanel({ port: panel.port, gateway: "http://127.0.0.1:1", dir: null })
+  servers.push(again.server)
+  assert.deepEqual([again.reused, again.port], [true, panel.port])
+  await assert.rejects(startPanel({ port: gwPort, gateway: "http://127.0.0.1:1", dir: null }), /被别的程序占用/)
+})
+
+test("插件重载：占着端口的旧面板退出后，新面板接手", async () => {
+  const old = await startPanel({ port: 0, gateway: "http://127.0.0.1:1", dir: null })
+  const next = await startPanel({ port: old.port, gateway: "http://127.0.0.1:1", dir: null })
+  servers.push(next.server)
+  assert.equal(next.reused, true)
+  old.server.closeAllConnections()
+  await new Promise((resolve) => old.server.close(resolve))
+  for (let i = 0; i < 30 && !next.server.listening; i++) await new Promise((r) => setTimeout(r, 100))
+  assert.ok(next.server.listening)
+  assert.equal((await call("/api/settings", { target: next })).status, 200)
+})

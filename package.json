@@ -1,0 +1,53 @@
+{
+  "name": "mitok",
+  "version": "0.1.0",
+  "description": "magpie tool plugin: verify which LLM actually serves an endpoint via model fingerprint detection, kept in sync with upstream Dubias (lmfpd)",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "mitok.hooks.mjs",
+    "lib",
+    "page",
+    "static",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-page",
+    "llm",
+    "fingerprint",
+    "detector"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "check": "node --check static/app.js && node --check page/boot.js"
+  },
+  "magpie": {
+    "name": "mitok",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij4KICA8cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJ4PSIxNSIgZmlsbD0iIzBiOTU4OSIvPgogIDxwYXRoIGZpbGw9IiNmNGZmZmQiIGQ9Ik0xMSA0OFYyMGE0IDQgMCAwIDEgNC00aDVsMTIgMTYgMTItMTZoNWE0IDQgMCAwIDEgNCA0djE3aC05di03TDM0LjUgNDNoLTVMMjAgMzB2MTh6Ii8+CiAgPHJlY3QgeD0iNDQiIHk9IjQwIiB3aWR0aD0iOSIgaGVpZ2h0PSI4IiByeD0iMS41IiBmaWxsPSIjOWFmZmUxIi8+Cjwvc3ZnPgo=",
+    "summary": {
+      "en": "Model fingerprint detection for every agent: see which model really serves an API. Detector and reference bank follow upstream Dubias (lmfpd) automatically.",
+      "zh": "给每个 agent 的模型指纹检测：看清 API 背后真正是哪个模型。检测器与参考库自动跟进上游 Dubias（lmfpd）。"
+    },
+    "page": {
+      "title": "mitok",
+      "titles": { "zh": "mitok 面板", "zh-TW": "mitok 面板" },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": { "port": 3516, "option": "port" }
+    },
+    "hooks": "./mitok.hooks.mjs",
+    "permissions": [],
+    "options": { "port": 3516, "gateway": "http://127.0.0.1:3425", "gatewayKey": "", "magpie": "magpie" }
+  },
+  "dependencies": {
+    "lmfpd": "0.0.1796750930111"
+  }
+}

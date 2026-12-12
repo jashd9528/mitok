@@ -1,0 +1,67 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { normalizeModelId, verdictOf, formatReport } from "../lib/report.mjs"
+
+const ranked = (models, extra = {}) => ({
+  prediction: models[0][0],
+  used_outputs: 3,
+  probability_status: "reference_calibrated",
+  probability: 0.8,
+  results: models.map(([model, family], i) => ({ model, family, score: 5 - i, probability: i ? 0.05 : 0.8 })),
+  ...extra,
+})
+const analysis = ranked([
+  ["claude-haiku-5.5", "claude"],
+  ["claude-opus-5.5", "claude"],
+  ["gpt-6-astra", "gpt"],
+  ["qwen4-max", "qwen"],
+  ["claude-sonnet-5", "claude"],
+])
+
+test("normalizeModelId：去掉多级供应商前缀与日期后缀", () => {
+  assert.equal(normalizeModelId("openrouter/anthropic/Claude-Haiku-5.5-20261001"), "claude-haiku-5.5")
+  assert.equal(normalizeModelId("deepseek-v4-pro-0813"), "deepseek-v4-pro-0813")
+  assert.equal(normalizeModelId("anyrouter/gemini-4-carbon[1M]"), "gemini-4-carbon")
+})
+
+test("verdictOf：按所填模型在排名中的位置与家族判定", () => {
+  assert.equal(verdictOf("openrouter/anthropic/claude-haiku-5.5", analysis).kind, "match")
+  assert.equal(verdictOf("claude-opus-5.5", analysis).kind, "likely")
+  assert.equal(verdictOf("claude-sonnet-5", analysis).kind, "family")
+  assert.equal(verdictOf("qwen4-max", analysis).kind, "mismatch")
+  assert.match(verdictOf("claude-next", analysis).text, /不在参考库.*同家族/)
+  assert.match(verdictOf("llama-5", analysis).text, /不在参考库.*其他家族/)
+  assert.equal(verdictOf("x", { results: [] }).kind, "inconclusive")
+})
+
+test("verdictOf：样本不足、未校准或并列时只展示候选", () => {
+  for (const extra of [
+    { used_outputs: 2 },
+    { probability_status: "uncalibrated" },
+    { probability: null },
+    { results: analysis.results.map((r) => ({ ...r, score: 1 })) },
+  ]) {
+    for (const model of ["claude-haiku-5.5", "qwen4-max"]) {
+      assert.equal(verdictOf(model, { ...analysis, ...extra }).kind, "uncertain")
+    }
+  }
+})
+
+test("formatReport：未校准时不给置信度，始终带免责行", () => {
+  const data = {
+    analysis: { ...analysis, used_outputs: 2, probability_status: "uncalibrated" },
+    bank: { models: 5 }, completed_rounds: 1, requested_rounds: 1, rounds: [],
+  }
+  const text = formatReport({ data, elapsedMs: 1200 }, {
+    claimed: "claude-haiku-5.5", host: "api.example.com", protocol: "chat", lmfpdVersion: "0.0.1",
+    verdict: verdictOf("claude-haiku-5.5", data.analysis),
+    bank: { source: "在线更新", builtAt: "2026-12-08T16:48:54.050Z" }, refreshError: "网络不通",
+  })
+  assert.match(text, /1\. claude-haiku-5\.5 .*← 所填模型/)
+  assert.match(text, /置信度：不可用/)
+  assert.doesNotMatch(text, /概率 [\d<≈]|与所填模型一致/)
+  assert.match(text, /建议复检/)
+  assert.match(text, /在线更新数据，2026-12-08/)
+  assert.match(text, /参考库在线更新失败.*网络不通/)
+  assert.match(text, /不是身份证明/)
+})

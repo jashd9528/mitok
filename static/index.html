@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="mitok-token" content="__MITOK_TOKEN__">
+<title>mitok 面板</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+  <h1 class="brand"><img src="icon.svg" alt="" width="30" height="30">mitok<span class="divider" aria-hidden="true">/</span><span id="section">分析</span></h1>
+  <div class="tools">
+    <div id="period" class="seg" role="group" aria-label="时段">
+      <button data-period="today">今天</button>
+      <button data-period="7d">近 7 天</button>
+      <button data-period="30d">近 30 天</button>
+    </div>
+    <button id="reload" class="icon-btn" title="刷新" aria-label="刷新">
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+    </button>
+  </div>
+</header>
+<nav id="tabs" class="seg" role="tablist" aria-label="mitok 功能"></nav>
+<main id="view" role="tabpanel" aria-labelledby="section"></main>
+<script src="app.js"></script>
+</body>
+</html>

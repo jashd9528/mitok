@@ -1,0 +1,57 @@
+name: Sync upstream lmfpd
+
+# 跟进上游 Dubias（github.com/Ikaleio/dubias）发布到 npm 的 lmfpd：
+# 有新版就升级、用真实新版跑测试，通过后提交到默认分支；配置了 NPM_TOKEN 时同时发布。
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - id: check
+        name: Compare the pinned lmfpd with npm latest
+        run: |
+          latest=$(npm view lmfpd dist-tags.latest)
+          pinned=$(node -p 'require("./package.json").dependencies.lmfpd')
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          if [ "$latest" = "$pinned" ]; then
+            echo "lmfpd $pinned is current."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "lmfpd $pinned -> $latest"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.check.outputs.changed == 'true'
+        run: npm install --save-exact --no-audit --no-fund "lmfpd@${{ steps.check.outputs.latest }}"
+      - if: steps.check.outputs.changed == 'true'
+        run: npm test
+      - if: steps.check.outputs.changed == 'true'
+        name: Commit the sync
+        run: |
+          npm version patch --no-git-tag-version
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(deps): sync lmfpd to ${{ steps.check.outputs.latest }}"
+          git push
+      - if: steps.check.outputs.changed == 'true' && env.NPM_TOKEN != ''
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -319,7 +319,11 @@ function providerTester(p) {
     try {
       const { models } = await api(`/api/provider-models?provider=${encodeURIComponent(p.id)}`)
       const was = pick.value
-      pick.replaceChildren(...models.map((m) => h("option", { value: m.id }, m.name === m.id ? m.id : `${m.name}（${m.id}）`)))
+      pick.replaceChildren(...models.map(({ id, name }) => {
+        const model = id.slice(id.indexOf("/") + 1)
+        const label = name === id || name.toLowerCase() === model.toLowerCase() ? model : `${name}（${model}）`
+        return h("option", { value: id, title: id }, label)
+      }))
       if (models.some((m) => m.id === was)) pick.value = was
       pick.hidden = testBtn.hidden = !models.length
       pick.title = pick.value
@@ -523,6 +527,7 @@ const keyOptions = (d) => Object.fromEntries([...d.keys, ...d.other].map((k) =>
 let callerLabels = {}
 let currentUI = {}
 let refreshTimer
+let filterTimer
 
 const eventFields = [
   ["provider", "供应商"], ["model", "请求模型"], ["actualModel", "实际模型"], ["effort", "请求思考强度"],
@@ -580,6 +585,7 @@ function drawChips() {
 }
 
 function closeFilters() {
+  clearTimeout(filterTimer)
   filterPanel.hidden = true
   filterAdd.setAttribute("aria-expanded", "false")
   filterPanel.replaceChildren()
@@ -587,6 +593,7 @@ function closeFilters() {
 
 function applyFilters(next, editing = false) {
   if (!editing) closeFilters()
+  const previous = filters[tab]
   filters[tab] = next
   if (keyPages.includes(tab)) {
     for (const name of keyPages) {
@@ -596,11 +603,23 @@ function applyFilters(next, editing = false) {
   }
   drawChips()
   if (currentUI.filter) currentUI.filter(next)
-  else render()
+  else if (view.querySelector(".error") || Object.keys({ ...previous, ...next }).some((key) => previous[key] !== next[key])) {
+    render({ keepFilters: editing })
+  }
 }
 
 function formValues() {
-  return Object.fromEntries([...new FormData(filterPanel)].map(([k, v]) => [k, v.trim()]).filter(([, v]) => v))
+  const next = Object.fromEntries([...new FormData(filterPanel)].map(([k, v]) => [k, v.trim()]).filter(([, v]) => v))
+  // 读取 Key 目录期间禁用的下拉框不会进入 FormData，保留当前 Key 的范围。
+  if (filterPanel.elements.namedItem("callerKey")?.disabled && filters[tab].callerKey) next.callerKey = filters[tab].callerKey
+  return next
+}
+
+// Magpie 的 iframe 只允许脚本，浏览器会在触发 submit 事件之前拦截表单提交。
+function finishFilters() {
+  if (!filterPanel.reportValidity()) return
+  applyFilters(formValues())
+  filterAdd.focus()
 }
 
 filterAdd.addEventListener("click", async () => {
@@ -628,7 +647,7 @@ filterAdd.addEventListener("click", async () => {
   }
   filterPanel.append(h("div", { class: "filter-actions" },
     h("button", { type: "button", class: "mini", onclick: () => applyFilters({}) }, "清空"),
-    h("button", { class: "mini primary", type: "submit" }, local ? "完成" : "应用筛选")))
+    h("button", { class: "mini primary", type: "button", onclick: finishFilters }, local ? "完成" : "应用筛选")))
   const select = filterPanel.elements.namedItem("callerKey")
   if (!select) return filterPanel.querySelector("input,select").focus()
   select.disabled = true
@@ -650,19 +669,20 @@ filterAdd.addEventListener("click", async () => {
     if (select.isConnected && document.activeElement === filterAdd) select.focus()
   }
 })
-filterPanel.addEventListener("input", () => {
-  if (currentUI.filter) applyFilters(formValues(), true)
+filterPanel.addEventListener("input", (event) => {
+  clearTimeout(filterTimer)
+  if (event.isComposing || !filterPanel.checkValidity()) return
+  if (currentUI.filter || event.target.matches("select")) applyFilters(formValues(), true)
+  else filterTimer = setTimeout(() => applyFilters(formValues(), true), 300)
 })
-filterPanel.addEventListener("submit", (event) => {
+filterPanel.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.isComposing || !event.target.matches("input")) return
   event.preventDefault()
-  const next = formValues()
-  if (filterPanel.elements.namedItem("callerKey")?.disabled && filters[tab].callerKey) next.callerKey = filters[tab].callerKey
-  if (currentUI.filter) closeFilters()
-  else applyFilters(next)
-  filterAdd.focus()
+  finishFilters()
 })
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return
+  // 第一次 Escape 交给展开的选项列表，不连带收起整个筛选面板。
+  if (event.key !== "Escape" || document.querySelector(":is(select:open)")) return
   if (pageMenu.open) {
     pageMenu.open = false
     pageMenu.querySelector("summary").focus()
@@ -730,10 +750,12 @@ document.addEventListener("click", (event) => {
   if (!pageMenu.contains(event.target)) pageMenu.open = false
 })
 
-// 排行与供应商使用同一个本地字标，不向外部图标服务发送模型或供应商 ID。
-function providerMark(id) {
-  const initial = Array.from(id)[0] || "·"
-  return h("span", { class: "provider-icon", "data-brand": id.toLowerCase(), "aria-hidden": "true" }, initial.toUpperCase())
+function providerMark(id, iconUrl) {
+  // 排行只提供 ID。供应商卡片使用本地图标，未收录的图标显示通用立方体。
+  const cube = () => icon("M12 2 3 7v10l9 5 9-5V7L12 2Z", "m3 7 9 5 9-5M12 12v10")
+  const mark = iconUrl === undefined ? (Array.from(id)[0] || "·").toUpperCase()
+    : iconUrl ? h("img", { src: iconUrl, alt: "", onerror: (event) => event.target.replaceWith(cube()) }) : cube()
+  return h("span", { class: "provider-icon", "data-brand": id.toLowerCase(), "aria-hidden": "true" }, mark)
 }
 
 const PAGES = {
@@ -1075,7 +1097,7 @@ const PAGES = {
     const grid = h("div", { class: "providers" }, d.providers.map((p) =>
       h("article", { class: "glass provider" },
         h("div", { class: "provider-heading" },
-          providerMark(p.id),
+          providerMark(p.id, p.iconUrl ?? null),
           h("div", {}, h("b", {}, p.name), h("small", {}, p.id)),
           h("span", { class: p.enabled ? "enabled" : "inactive" }, p.enabled ? [icon("M5 12l4 4L19 6"), `已启用 ${num(p.enabled)}`] : "未启用"),
         ),
@@ -1187,15 +1209,16 @@ const TABS = [
   ["settings", "设置", "M3 6h3m4 0h11M3 18h11m4 0h3M10 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0M18 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0"],
 ]
 
-async function render() {
+async function render({ keepFilters = false } = {}) {
   const mine = ++seq
   const ui = {}
   clearTimeout(refreshTimer)
   onScreen.disconnect()
   pendingVerdicts.clear()
-  closeFilters()
+  if (!keepFilters) closeFilters()
   pageMenu.open = false
-  pageMenu.hidden = filterChips.hidden = filterAdd.disabled = true
+  pageMenu.hidden = true
+  if (!keepFilters) filterChips.hidden = filterAdd.disabled = true
   filterAdd.hidden = tab === "settings"
   auto.hidden = tab === "keys" || tab === "settings"
   for (const button of tabsEl.children) {

@@ -1,4 +1,5 @@
 """python -X utf8 test/ui.py — 在 Chromium 中运行真实面板，所有请求由本地夹具应答。"""
+import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ assets = {
     "/app.js": ("static/app.js", "text/javascript"),
     "/style.css": ("static/style.css", "text/css"),
     "/icon.svg": ("page/icon.svg", "image/svg+xml"),
+    "/provider-icons/newapi-color.svg": ("lib/provider-icons/newapi-color.svg", "image/svg+xml"),
 }
 key = dict(id="ab0001", name="test-a", state="enabled", note="团队 A", preview="ab***", access="full",
            quota=dict(plan="day", tokens=1000, tokensUsed=3, cost=None, costUsed=None), usage=dict(calls=3),
@@ -20,19 +22,20 @@ event = dict(agent="Codex", provider="Lab", model="group/x", actualModel="model-
              account="a***@example.com", errType="usage_limit", err="quota exceeded", effort="high")
 data = {
     "/api/overview": dict(categories=[], models=[], cost=0, unpricedCalls=0, totals=dict(calls=0, errors=0)),
-    "/api/providers": {"providers": [dict(id="lab", name="Lab", models=2, calls=3, cost=0.01, enabled=1, keys=1,
-                                         modelIds=["lab/model-a", "lab/model-b"])]},
+    "/api/providers": {"providers": [dict(id="lab", name="Lab", models=2, calls=3, errors=1, cost=0.01, enabled=1, keys=1,
+                                         iconUrl="/provider-icons/newapi-color.svg", modelIds=["lab/model-a", "lab/model-b"])]},
     "/api/provider-models": {"models": [dict(id=m, name=m) for m in ("lab/model-a", "lab/model-b")]},
-    "/api/keys": dict(keys=[key, dict(key, id="ab0003", name="free", note="", quota={"plan": "off"}, usage=None),
+    "/api/keys": dict(keys=[key, dict(key, id="ab0003", name="free", note="", quota={"plan": "off"}, usage=None,
+                                      models="all", accounts="all", access="read-only", concurrency=2),
                             dict(key, id="ab0002", name="test-b", state="paused", note="", models="other (2 more)")],
                       other=[dict(id="none", calls=2)], canNote=True),
     "/api/requests": dict(scanned=1, total=1, rows=[event]),
     "/api/errors": dict(scanned=1, total=1, rows=[event]),
     "/api/accounts": dict(accounts=[dict(name="Lab", provider="lab", user=event["account"], kind="subscription",
                                          enabled=None, windows=[], error="quota"),
-                                    dict(name="Other", provider="other", user="B", enabled=True, windows=[])]),
+                                    dict(name="Other", provider="other", user="B", kind="account", enabled=True, windows=[])]),
     "/api/settings": dict(prices={}, priceFields=["input", "output"], gatewayKey="ab***", canSave=True),
-    "/api/models": dict(models=[]),
+    "/api/models": dict(models=[dict(id="model-a", name="A")]),
 }
 queries = []
 actions = []
@@ -58,6 +61,10 @@ def handle(route):
     if path in assets:
         file, mime = assets[path]
         return route.fulfill(body=(root / file).read_bytes(), content_type=mime + "; charset=utf-8")
+    cors = {"Access-Control-Allow-Origin": "null", "Access-Control-Allow-Headers": "Authorization, Content-Type",
+            "Access-Control-Allow-Methods": "GET, PUT, POST, DELETE"}
+    if req.method == "OPTIONS":
+        return route.fulfill(status=204, headers=cors)
     if path == "/api/detect":
         kind = next(verdicts)
         detections.append(kind)
@@ -79,23 +86,63 @@ def handle(route):
         return route.fulfill(json=dict(kind=kind, label=kind, text="候选排名", top="model-a", claimedRank=rank,
                                        ranking=ranking, used=2 if probability is None else 3,
                                        probability=probability, elapsedMs=1400, model=model))
+    if req.method != "GET":
+        body = req.post_data_json if req.post_data else None
+        actions.append((req.method, path, body))
     if path.startswith("/api/keys/"):
-        actions.append((path, req.post_data_json if req.post_data else None))
-        return route.fulfill(json={"ok": True})
+        keys = data["/api/keys"]["keys"]
+        item = next(k for k in keys if k["id"] == path.split("/")[3])
+        if path.endswith("/limit"):
+            item["quota"] = dict(body, tokensUsed=0, costUsed=0)
+        elif path.endswith("/concurrency"):
+            item["concurrency"] = body["n"]
+        elif path.endswith("/routing"):
+            for field, values in body.items():
+                item[field] = ",".join(values) or "all"
+        elif path.endswith("/note"):
+            item["note"] = body["note"]
+        elif req.method == "DELETE":
+            keys.remove(item)
+        return route.fulfill(json={"ok": True}, headers=cors)
+    if path == "/api/keys" and req.method == "POST":
+        created = dict(key, id="ab0004", name=body["name"], note="", state="enabled", access="read-only" if body["readOnly"] else "full",
+                       preview="fixture…", quota={"plan": "off"}, usage=None, models="all", accounts="all")
+        data["/api/keys"]["keys"].append(created)
+        return route.fulfill(json={"key": "fixture-value"}, headers=cors)
+    if path == "/api/notes" and req.method == "POST":
+        for item in data["/api/keys"]["keys"]:
+            item["note"] = body["notes"].get(item["id"], item["note"])
+        return route.fulfill(json={"notes": body["notes"]}, headers=cors)
+    if path == "/api/settings" and req.method == "PUT":
+        data["/api/settings"]["prices"] = body["prices"]
+        return route.fulfill(json=data["/api/settings"], headers=cors)
     if path in data:
-        if req.method == "GET":
-            queries.append((path, parse_qs(url.query)))
-        cors = {"Access-Control-Allow-Origin": "null", "Access-Control-Allow-Headers": "Authorization, Content-Type"}
-        return route.fulfill(json=data[path], headers=cors)
+        queries.append((path, parse_qs(url.query)))
+        reply = data[path]
+        if path == "/api/requests" and "provider" in parse_qs(url.query):
+            name = parse_qs(url.query)["provider"][0].lower()
+            reply = dict(reply, rows=[r for r in reply["rows"] if name in r["provider"].lower()])
+        return route.fulfill(json=reply, headers=cors)
     return route.abort()
+
+
+def choose(select, value):
+    # select_option 直接改值，抓不到宿主中点击后只有焦点、无法点选的问题。
+    select.click()
+    option = select.locator(f'option[value="{value}"]')
+    expect(option).to_be_visible()
+    option.click()
+    expect(option).not_to_be_visible()
 
 
 with sync_playwright() as pw:
     browser = pw.chromium.launch()
     try:
         page = browser.new_page(viewport={"width": 1440, "height": 900}, reduced_motion="no-preference")
-        page.clock.install(time=datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc))
         page.set_default_timeout(5000)
+        page.add_init_script('''Object.defineProperty(navigator, 'clipboard', {value: {
+            writeText: async text => { window.copied = text }
+        }})''')
         page.route("**/*", handle)
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.set_viewport_size({"width": 390, "height": 844})
@@ -108,24 +155,136 @@ with sync_playwright() as pw:
         frame.locator("#page-menu > summary").click()
         frame.get_by_text("导出分析数据（JSON）").click()
         expect(frame.get_by_label("导出内容")).to_have_value(re.compile("totals"))
+        frame.get_by_text("复制", exact=True).click()
+        expect(frame.get_by_text("已复制", exact=True)).to_be_visible()
+        assert frame.locator("body").evaluate("() => window.copied") == frame.get_by_label("导出内容").input_value()
         frame.get_by_text("关闭", exact=True).click()
         frame.locator('[data-tab="overview"]').press("Home")
         expect(frame.locator(".keys")).to_be_visible()
         expect(frame.locator('[data-tab="keys"]')).to_have_attribute("aria-selected", "true")
+        # Magpie 的 iframe 只有 allow-scripts，浏览器会拦截原生表单提交。
+        data["/api/requests"] = dict(scanned=3, total=3, rows=[dict(event, provider=p) for p in ("relayfor", "CPA", "Lab")])
+        frame.locator("[data-tab=requests]").click()
+        expect(frame.locator("tbody tr")).to_have_count(3)
+        frame.locator("#filter-add").click()
+        provider = frame.get_by_label("筛选：供应商", exact=True)
+        provider.fill("re")
+        frame.get_by_text("应用筛选", exact=True).click()
+        expect(frame.locator("tbody td:nth-child(3)")).to_have_text(["relayfor"])
+        expect(frame.locator("#filter-panel")).to_be_hidden()
+        frame.locator("#filter-add").click()
+        provider.fill("cpa")
+        expect(frame.locator("tbody td:nth-child(3)")).to_have_text(["CPA"])
+        expect(provider).to_be_focused()
+        status = frame.get_by_label("筛选：HTTP 状态码", exact=True)
+        status.fill("42")
+        status.press("Enter")
+        expect(status).to_be_visible()
+        status.fill("429")
+        status.press("Enter")
+        expect(frame.locator("#filter-panel")).to_be_hidden()
+        expect(frame.locator("#filter-chips")).to_contain_text("429")
+        expect(frame.locator("tbody tr")).to_have_count(1)
+        assert queries[-1][1]["status"] == ["429"] and queries[-1][1]["provider"] == ["cpa"]
+        frame.locator("#filter-chips").get_by_text("清除全部筛选").click()
+        expect(frame.locator("tbody tr")).to_have_count(3)
+        data["/api/requests"] = dict(scanned=1, total=1, rows=[event])
+        frame.locator("[data-tab=errors]").click()
+        frame.locator("#filter-add").click()
+        choose(frame.get_by_label("筛选：替换情况"), "model")
+        expect(frame.locator("#filter-chips")).to_contain_text("模型有变化")
+        expect(frame.locator("tbody tr")).to_have_count(1)
+        assert queries[-1][0] == "/api/errors" and queries[-1][1]["change"] == ["model"]
+        print("PASS embedded filters: apply, live provider, status validation, Enter, clear, error selection")
+        frame.locator("[data-tab=accounts]").click()
+        add = frame.locator("#filter-add")
+        panel = frame.locator("#filter-panel")
+        chips = frame.locator("#filter-chips")
+        cards = frame.locator(".account:visible")
+        expect(cards).to_have_count(2)
+        add.click()
+        kind = frame.get_by_label("筛选：类别", exact=True)
+        choose(kind, "subscription")
+        expect(cards).to_have_count(1)
+        expect(cards).to_contain_text("Lab")
+        expect(chips).to_contain_text("类别：subscription")
+        kind.click()
+        expect(kind.locator("option").first).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(kind.locator("option").first).to_be_hidden()
+        expect(kind).to_be_visible()
+        expect(kind).to_have_value("subscription")
+        kind.click()
+        page.keyboard.press("ArrowUp")
+        page.keyboard.press("Enter")
+        expect(kind).to_have_value("account")
+        expect(cards).to_contain_text("Other")
+        panel.get_by_text("完成").click()
+        expect(panel).to_be_hidden()
+        add.click()
+        expect(kind).to_have_value("account")
+        panel.get_by_text("清空").click()
+        expect(chips).to_be_hidden()
+        expect(cards).to_have_count(2)
+        print("PASS category: embedded click, visible choices, subscription 2->1, Escape, arrows, Enter, done, clear")
+
+        # 每个下拉框实际点开并点选，验证各页面的筛选结果或发出的查询。
+        page.set_viewport_size({"width": 1080, "height": 800})
+        for tab, fields in {
+            "accounts": [("provider", "lab"), ("state", "unknown"), ("health", "error")],
+            "keys": [("state", "enabled"), ("plan", "off"), ("access", "read-only"), ("concurrency", "limited"), ("route", "all")],
+            "providers": [("state", "on"), ("type", "key"), ("model", "model-a"), ("usage", "failed"), ("verdict", "pending")],
+            "overview": [("callerKey", "ab0001")],
+            "requests": [("callerKey", "ab0002"), ("result", "failed"), ("change", "model")],
+            "errors": [("callerKey", "none"), ("change", "both")],
+        }.items():
+            frame.locator(f"[data-tab={tab}]").click()
+            add.click()
+            expect(panel.locator("select")).to_have_count(len(fields) + int(tab == "accounts"))
+            for name, value in fields:
+                control = panel.locator(f"select[name={name}]")
+                choose(control, value)
+                expect(control).to_have_value(value)
+                expect(chips).to_contain_text(control.locator("option:checked").text_content())
+                if tab in ("overview", "requests", "errors"):
+                    expect(frame.locator("#reload")).not_to_have_class(re.compile("spin"))
+                    assert queries[-1][0] == f"/api/{tab}" and queries[-1][1][name] == [value], queries[-1]
+            if tab == "keys":
+                expect(frame.locator(".keys tbody tr:visible")).to_contain_text("free")
+            if tab == "accounts":
+                expect(cards).to_contain_text("Lab")
+            if tab == "providers":
+                expect(frame.locator(".provider:visible")).to_contain_text("Lab")
+            panel.get_by_text("清空").click()
+            expect(chips).to_be_hidden()
+        print("PASS pickers: all 20 embedded filter menus opened and selected with the mouse")
+        page.clock.install(time=datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc))
         page.set_viewport_size({"width": 1440, "height": 900})
         page.goto("http://mitok.localhost/?theme=light")
         expect(page.locator("html")).to_have_attribute("data-theme", "light")
         expect(page.locator(".card:not(.sk)")).to_have_count(4)
         expect(page.locator(".brand img")).to_have_js_property("complete", True)
         assert page.locator(".brand img").evaluate("img => img.naturalWidth > 0")
-        page.locator('[data-period="7d"]').click()
-        expect(page.locator('[data-period="7d"]')).to_have_attribute("aria-pressed", "true")
+        for direction, tab in [("End", "settings"), ("ArrowLeft", "providers"), ("ArrowRight", "settings"), ("Home", "keys"), ("ArrowRight", "overview")]:
+            page.locator('[aria-selected=true]').press(direction)
+            expect(page.locator(f'[data-tab={tab}]')).to_be_focused()
+            expect(page.locator("#reload")).not_to_have_class(re.compile("spin"))
+        for period in ("30d", "today", "7d"):
+            button = page.locator(f'[data-period="{period}"]')
+            with page.expect_response(f"**/api/overview?period={period}"):
+                button.click()
+            expect(button).to_have_attribute("aria-pressed", "true")
+        with page.expect_response("**/api/overview?period=7d"):
+            page.locator("#reload").click()
         print("PASS design: embedded dark, standalone light, logo, narrow tabs, keyboard, period")
         page.locator("[data-tab=providers]").click()
         expect(page.locator(".provider")).to_have_count(1)
+        logo = page.locator(".provider-icon img")
+        expect(logo).to_have_js_property("complete", True)
+        assert logo.evaluate("img => img.naturalWidth > 0")
         page.get_by_text("获取模型", exact=True).click()
         pick = page.get_by_label("Lab 的模型")
-        pick.select_option("lab/model-a")
+        choose(pick, "lab/model-a")
         run = page.get_by_text("测试", exact=True)
         page.clock.pause_at(datetime(2026, 12, 12, 12, 1, tzinfo=timezone.utc))
         run.click()
@@ -151,7 +310,7 @@ with sync_playwright() as pw:
         page.get_by_role("button", name="收起检测结果").click()
         expect(result).not_to_be_visible()
         page.clock.resume()
-        pick.select_option("lab/model-b")
+        choose(pick, "lab/model-b")
         expect(expand).to_have_count(0)
         expect(result).not_to_be_visible()
         expect(page.locator(".fx")).to_have_count(0)
@@ -192,7 +351,7 @@ with sync_playwright() as pw:
         expect(page.get_by_role("button", name="收起检测结果")).to_be_visible()
         page.clock.fast_forward(3500)
         page.emulate_media(reduced_motion="reduce")
-        pick.select_option("lab/model-a")
+        choose(pick, "lab/model-a")
         run.click()
         expect(head).to_contain_text("match")
         expect(page.get_by_role("button", name="收起检测结果")).to_be_visible()
@@ -225,7 +384,7 @@ with sync_playwright() as pw:
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.set_viewport_size({"width": 1440, "height": 900})
         print("PASS motion: all 7 verdicts, rank 2/3, replay without requests, errors, reduced motion, narrow viewport")
-        pick.select_option("lab/model-b")
+        choose(pick, "lab/model-b")
         page.get_by_role("button", name="重新获取（2）").click()
         expect(result).not_to_be_visible()
         expect(page.locator(".fx")).to_have_count(0)
@@ -267,7 +426,7 @@ with sync_playwright() as pw:
         accounts.fill("lab/!b, @team")
         with page.expect_response("**/api/keys?*"):
             save.click()
-        assert actions == [("/api/keys/ab0001/routing", {"accounts": ["lab/!b", "@team"]})], actions
+        assert actions == [("PUT", "/api/keys/ab0001/routing", {"accounts": ["lab/!b", "@team"]})], actions
         edit.last.click()
         expect(page.get_by_label("可用模型").last).to_have_attribute("readonly", "")
         print("PASS routing: preserve, cancel, confirm clear, partial save, unknown rule")
@@ -284,6 +443,23 @@ with sync_playwright() as pw:
         def switch(tab):
             page.locator(f"[data-tab={tab}]").click()
             expect(page.locator("#reload")).not_to_have_class(re.compile("spin"))
+
+        def download(label, name):
+            menu.click()
+            with page.expect_download() as info:
+                page.get_by_text(label, exact=True).click()
+            assert info.value.suggested_filename == f"mitok-{name}.json"
+            return json.loads(info.value.path().read_text(encoding="utf-8"))
+
+        def confirm(button, expected):
+            before = len(actions)
+            button.click()
+            expect(button).to_have_class(re.compile("armed"))
+            assert len(actions) == before
+            with page.expect_response("**/api/keys?*"):
+                button.click()
+            expect(page.locator("#reload")).not_to_have_class(re.compile("spin"))
+            assert actions[before:] == expected, actions[before:]
 
         assert add.bounding_box()["x"] > page.locator("[data-tab=settings]").bounding_box()["x"]
         expect(page.locator("#view #filter-add")).to_have_count(0)
@@ -327,9 +503,9 @@ with sync_playwright() as pw:
         with page.expect_response("**/api/keys?*"):
             reset.click()
         expect(chips).to_contain_text("test-a")
-        assert actions[1:] == [("/api/keys/ab0001/reset", None)], actions
+        assert actions[1:] == [("POST", "/api/keys/ab0001/reset", None)], actions
         add.click()
-        page.get_by_label("筛选：状态", exact=True).select_option("paused")
+        choose(page.get_by_label("筛选：状态", exact=True), "paused")
         expect(page.locator(".keys")).to_be_hidden()
         chips.get_by_label("移除筛选：关键词").click()
         expect(page.locator(".keys tbody tr:visible")).to_have_count(1)
@@ -341,6 +517,77 @@ with sync_playwright() as pw:
         page.get_by_text("取消选择", exact=True).click()
         print("PASS reset: shared bar, usage, selected/filtered scope, unlimited and hidden excluded, reconfirmation")
 
+        all_keys.check()
+        resets = [("POST", f"/api/keys/{k}/reset", None) for k in ("ab0001", "ab0002")]
+        confirm(batch, resets)
+        menu.click()
+        confirm(reset, resets)
+        page.get_by_text("+ 新建 Key", exact=True).click()
+        dialog = page.locator("dialog")
+        dialog.get_by_label("名称").fill("fixture")
+        dialog.get_by_label("只读 Key").check()
+        dialog.get_by_text("创建", exact=True).click()
+        out = dialog.get_by_label("完整 Key")
+        expect(out).to_have_attribute("readonly", "")
+        assert actions[-1] == ("POST", "/api/keys", {"name": "fixture", "readOnly": True})
+        dialog.get_by_text("复制", exact=True).click()
+        expect(dialog).to_contain_text("已复制")
+        assert out.input_value() and page.evaluate("window.copied") == out.input_value()
+        dialog.get_by_text("关闭", exact=True).click()
+        expect(out).to_have_count(0)
+        row = page.locator(".keys tbody tr").filter(has_text="fixture")
+        expect(row).to_contain_text("read-only")
+        row.get_by_title("复制 ID").click()
+        expect(row).to_contain_text("已复制")
+        assert page.evaluate("window.copied") == "ab0004"
+        row.get_by_text("备注", exact=True).click()
+        row.get_by_label("备注", exact=True).fill("临时备注")
+        row.locator(".keycell .primary").click()
+        expect(row.locator(".note")).to_have_text("临时备注")
+        notes = download("导出备注文件", "key-notes")
+        assert notes == {"ab0001": "团队 A", "ab0004": "临时备注"}
+        menu.click()
+        with page.expect_file_chooser() as chooser:
+            page.get_by_text("导入备注文件").click()
+        chooser.value.set_files({"name": "notes.json", "mimeType": "application/json",
+                                 "buffer": json.dumps({"ab0004": "新备注"}).encode()})
+        expect(row.locator(".note")).to_have_text("新备注")
+        print("PASS keys: selected/all reset, create read-only, copy value and ID, save/export/import notes")
+
+        path = "/api/keys/ab0004"
+        plan = row.get_by_label("订阅计划")
+        choose(plan, "week")
+        row.get_by_label("Token 上限").fill("2000")
+        row.get_by_label("费用上限").fill("1.25")
+        row.get_by_role("button", name="保存", exact=True).click()
+        expect(row.locator(".quota")).to_contain_text("每周")
+        assert actions[-1] == ("PUT", path + "/limit", dict(plan="week", tokens=2000, cost=1.25))
+        conc = row.get_by_label("并发限制")
+        choose(conc, "custom")
+        number = row.get_by_label("自定义并发上限")
+        number.fill("12")
+        number.press("Tab")
+        expect(conc).to_have_value("12")
+        assert actions[-1] == ("PUT", path + "/concurrency", {"n": 12})
+        with page.expect_response("**/api/keys?*"):
+            choose(conc, "2")
+        assert actions[-1] == ("PUT", path + "/concurrency", {"n": 2})
+        row.get_by_text("编辑", exact=True).click()
+        row.get_by_label("可用模型").fill("lab/model-a")
+        row.get_by_label("可用账号").fill("lab/b")
+        row.locator(".route .primary").click()
+        expect(row).to_contain_text("模型：lab/model-a")
+        row.get_by_text("编辑", exact=True).click()
+        row.get_by_label("可用模型").fill("")
+        confirm(row.locator(".route .primary"), [("PUT", path + "/routing", {"models": []})])
+        expect(row).to_contain_text("账号：lab/b")
+        confirm(row.get_by_text("清空"), [("PUT", path + "/routing", {"models": [], "accounts": []})])
+        expect(row.get_by_text("清空")).to_be_disabled()
+        confirm(row.get_by_text("重置额度"), [("POST", path + "/reset", None)])
+        confirm(row.locator("button.danger"), [("DELETE", path, None)])
+        expect(row).to_have_count(0)
+        print("PASS keys: weekly limits, custom/preset concurrency, clear one/both routes, reset and delete")
+
         privacy.click()
         expect(page.locator(".keycell code").first).to_have_css("filter", "blur(5px)")
         switch("overview")
@@ -350,7 +597,7 @@ with sync_playwright() as pw:
         expect(caller).not_to_contain_text("test-a")
         privacy.click()
         add.click()
-        caller.select_option("ab0001")
+        choose(caller, "ab0001")
         apply.click()
         expect(page.locator(".card:not(.sk)")).to_have_count(4)
         assert queries[-1] == ("/api/overview", {"period": ["7d"], "callerKey": ["ab0001"]})
@@ -358,9 +605,9 @@ with sync_playwright() as pw:
         assert queries[-1][1]["callerKey"] == ["ab0001"]
         expect(chips).to_contain_text("团队 A")
         add.click()
-        page.get_by_label("筛选：请求模型", exact=True).fill("group/x")
-        page.get_by_label("筛选：替换情况").select_option("model")
         data["/api/requests"] = dict(scanned=2000, total=2001, rows=[])
+        page.get_by_label("筛选：请求模型", exact=True).fill("group/x")
+        choose(page.get_by_label("筛选：替换情况"), "model")
         apply.click()
         more = page.get_by_text("加载更多", exact=True)
         expect(more).to_be_visible()
@@ -372,6 +619,7 @@ with sync_playwright() as pw:
         assert queries[-1][1]["offset"] == ["2000"] and queries[-1][1]["callerKey"] == ["ab0001"]
         data["/api/requests"] = dict(scanned=1, total=1, rows=[event])
         assert queries[-1][1]["model"] == ["group/x"] and queries[-1][1]["change"] == ["model"]
+        assert download("导出已加载事件（JSON）", "requests") == [event]
         menu.click()
         page.get_by_text("显示列", exact=True).click()
         page.locator("#page-menu").get_by_text("账号", exact=True).click()
@@ -380,11 +628,12 @@ with sync_playwright() as pw:
         switch("errors")
         assert queries[-1][1]["callerKey"] == ["ab0001"] and "model" not in queries[-1][1]
         add.click()
-        caller.select_option("none")
+        choose(caller, "none")
         page.get_by_label("筛选：错误类型").fill("usage")
         apply.click()
         expect(page.locator("tbody")).to_contain_text("usage_limit")
         assert queries[-1][1]["errorType"] == ["usage"]
+        assert download("导出已加载事件（JSON）", "errors") == [event]
         privacy.click()
         expect(page.locator("tbody .sensitive").last).to_have_css("filter", "blur(5px)")
         switch("overview")
@@ -400,36 +649,69 @@ with sync_playwright() as pw:
         print("PASS events: API Key across three views, local conditions, columns, privacy, unbound and clear")
 
         switch("accounts")
+        menu.click()
+        page.get_by_text("仅看额度查询异常").click()
+        expect(page.locator(".account:visible")).to_contain_text("quota")
+        chips.get_by_text("清除全部筛选").click()
+        expect(page.locator(".account:visible")).to_have_count(2)
         add.click()
-        page.get_by_label("筛选：启用状态").select_option("unknown")
+        choose(page.get_by_label("筛选：启用状态"), "unknown")
         expect(page.locator(".account:visible")).to_have_count(1)
         expect(page.locator(".account:visible")).to_contain_text("状态未知")
+        data["/api/providers"]["providers"].append(dict(id="generic", name="Generic", iconUrl=None, errors=0))
         switch("providers")
+        expect(page.locator(".provider:visible")).to_have_count(2)
+        expect(page.locator(".provider").last.locator(".provider-icon svg")).to_be_visible()
+        data["/api/providers"]["providers"][-1]["iconUrl"] = "data:image/png;base64,AAAA"
+        page.locator("#reload").click()
+        expect(page.locator("#reload")).not_to_have_class(re.compile("spin"))
+        expect(page.locator(".provider").last.locator(".provider-icon svg")).to_be_visible()
+        expect(page.locator(".provider").last.locator(".provider-icon img")).to_have_count(0)
+        menu.click()
+        page.get_by_text("仅看有失败的供应商").click()
+        expect(chips).to_contain_text("有失败")
+        expect(page.locator(".provider:visible")).to_contain_text("Lab")
         add.click()
-        page.get_by_label("筛选：模型", exact=True).select_option("model-a")
-        expect(page.locator(".provider")).to_be_visible()
-        page.get_by_label("筛选：状态", exact=True).select_option("off")
-        expect(page.locator(".provider")).to_be_hidden()
+        choose(page.get_by_label("筛选：模型", exact=True), "model-a")
+        expect(page.locator(".provider:visible")).to_have_count(1)
+        choose(page.get_by_label("筛选：状态", exact=True), "off")
+        expect(page.locator(".provider:visible")).to_have_count(0)
         page.set_viewport_size({"width": 390, "height": 844})
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         chips.get_by_text("清除全部筛选").click()
-        expect(page.locator(".provider")).to_be_visible()
+        expect(page.locator(".provider:visible")).to_have_count(2)
         switch("settings")
         expect(add).to_be_hidden()
         expect(menu).to_be_hidden()
         expect(page.locator("#auto-refresh")).to_be_hidden()
+        page.get_by_text("添加模型", exact=True).click()
+        prices = page.locator(".prices tbody tr")
+        expect(prices).to_have_count(2)
+        prices.first.get_by_text("移除").click()
+        expect(prices).to_have_count(1)
+        expect(page.locator("#mitok-models option")).to_have_attribute("value", "model-a")
+        prices.get_by_label("模型").fill("model-a")
+        prices.get_by_label("输入").fill("0.5")
+        prices.get_by_label("输出").fill("2")
+        page.get_by_text("保存价格表").click()
+        expect(page.get_by_text("已保存", exact=True)).to_be_visible()
+        assert actions[-1] == ("PUT", "/api/settings", {"prices": {"model-a": {"input": 0.5, "output": 2}}})
+        page.locator("#reload").click()
+        expect(prices.get_by_label("输入")).to_have_value("0.5")
+        expect(prices.get_by_label("输出")).to_have_value("2")
+        print("PASS menus and settings: event downloads, quick filters, model add/remove, price save and reload")
         switch("overview")
         auto = page.locator("#auto-refresh")
         add.click()
         expect(caller).to_be_enabled()
-        auto.select_option("5")
+        choose(auto, "5")
         count = len(queries)
         page.clock.fast_forward(5100)
         assert len(queries) == count
         page.keyboard.press("Escape")
         with page.expect_request("**/api/overview?*"):
             page.clock.fast_forward(5100)
-        auto.select_option("0")
+        choose(auto, "0")
         data["/api/keys"] = dict(keys=[], other=[], canNote=True)
         switch("keys")
         expect(page.get_by_text("+ 新建 Key", exact=True)).to_be_visible()

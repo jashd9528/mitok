@@ -74,6 +74,21 @@ input:focus, select:focus { border-color: var(--accent); }
 input[type="checkbox"] { width: 15px; height: 15px; margin: 0; vertical-align: middle; accent-color: var(--fill); }
 select { cursor: pointer; }
 select option { color: var(--fg); background: var(--popup); }
+/* 在文档顶层绘制选项，避开宿主窗口的原生下拉弹窗。旧浏览器保留原生控件。 */
+@supports (appearance: base-select) and selector(select::picker(select)) {
+  select, select::picker(select) { appearance: base-select; }
+  select { align-items: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  select::picker-icon { flex: none; }
+  select:open::picker-icon { rotate: 180deg; }
+  select::picker(select) {
+    min-width: anchor-size(width); max-width: min(26rem, 95vw); max-height: min(45vh, 320px);
+    margin-block: 4px; padding: 4px; font: inherit; color: var(--fg); background: var(--popup);
+    border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 8px 28px rgb(0 0 0 / .18);
+  }
+  select option { padding: 6px; border-radius: 6px; white-space: normal; overflow-wrap: anywhere; }
+  select option:checked { background: var(--selected); color: var(--accent); }
+  select option:is(:hover, :focus-visible) { background: var(--hover); outline-offset: -2px; }
+}
 button:disabled, select:disabled, input:disabled { opacity: .5; cursor: not-allowed; }
 .busy, button.busy:disabled { opacity: .8; cursor: progress; }
 button.busy::after { content: ""; display: inline-block; width: .8em; height: .8em; margin-left: 6px; vertical-align: -1px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
@@ -149,6 +164,8 @@ td:first-child { color: var(--fg); }
 .enabled { display: flex; align-items: center; gap: 4px; font-weight: 600; color: var(--ok); }
 .inactive { color: var(--muted); }
 .provider-icon { display: grid; place-items: center; flex: none; width: 42px; height: 42px; border-radius: 12px; color: var(--accent); background: color-mix(in srgb, currentColor 10%, var(--solid)); font-size: 20px; font-weight: 650; }
+.provider-icon:has(img) { background: #fff; }
+.provider-icon img, .provider-icon svg { width: 26px; height: 26px; object-fit: contain; }
 .provider-icon[data-brand="anthropic"], .provider-icon[data-brand="claude"] { color: light-dark(#a34e2a, #f5a981); }
 .provider-icon[data-brand="google"], .provider-icon[data-brand="gemini"], .provider-icon[data-brand="deepseek"] { color: light-dark(#2259a1, #8bbafb); }
 .provider-icon[data-brand="qwen"] { color: light-dark(#6e49ba, #bfabff); }
@@ -156,8 +173,9 @@ td:first-child { color: var(--fg); }
 .provider-meta, .provider dt { color: var(--muted); font-size: 13px; }
 .provider dl { margin: 2px 0; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .provider dd { margin: 2px 0 0; color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
-.provider-tools { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 13px; margin-top: 3px; }
-.provider-tools select { flex: 1; min-width: 90px; font-size: 13px; text-overflow: ellipsis; }
+.provider-tools { display: flex; align-items: center; gap: 7px; min-width: 0; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 13px; margin-top: 3px; }
+.provider-tools button { flex: none; }
+.provider-tools select { flex: 1 1 90px; min-width: 0; width: 0; font-size: 13px; text-overflow: ellipsis; }
 .provider-tools .busy.icon-btn svg { animation: spin .85s linear infinite; }
 .provider-tools .busy.icon-btn::after { display: none; }
 

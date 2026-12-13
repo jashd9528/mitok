@@ -1,6 +1,7 @@
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import http from "node:http"
+import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -86,7 +87,7 @@ const gw = http.createServer((req, res) => {
     ] })
   }
   if (url.pathname === "/v1/models") return json({ data: [
-    { id: "p1/m1" }, { id: "p3/m3" }, { id: "p4/m3" },
+    { id: "p1/m1" }, { id: "p3/m3" }, { id: "newapi/m3" },
     { id: "auto/fast", magpie_label: "routing group" },
     { id: "group/g1", magpie_label: "routing group" },
     { id: "p1/alias", magpie_label: "routing group" },
@@ -251,10 +252,12 @@ test("API Key、认证文件和 AI 供应商", async () => {
   assert.ok(!accounts.text.includes("owner@"))
 
   const { providers } = (await call("/api/providers")).json
-  // 路由组不是供应商；保留已停用的 p3 和只有模型、没有账号的 p4。
-  assert.deepEqual(providers.map((p) => p.id).sort(), ["p1", "p3", "p4"])
+  // 路由组不是供应商；保留已停用的 p3 和只有模型、没有账号的 newapi。
+  assert.deepEqual(providers.map((p) => p.id).sort(), ["newapi", "p1", "p3"])
   const p1 = providers.find((p) => p.id === "p1")
   const p3 = providers.find((p) => p.id === "p3")
+  assert.equal(p1.iconUrl, null)
+  assert.equal(providers.find((p) => p.id === "newapi").iconUrl, "/provider-icons/newapi-color.svg")
   assert.deepEqual([p1.accounts, p1.enabled, p1.models, p1.calls], [1, 1, 1, 2])
   assert.deepEqual([p3.keys, p3.enabled, p3.models, p3.calls], [1, 0, 1, 0])
   assert.deepEqual(p1.modelIds, ["p1/m1"])
@@ -270,6 +273,51 @@ test("API Key、认证文件和 AI 供应商", async () => {
 
   // 设置页的模型列表：去掉供应商前缀，和计费匹配价格用的名字一致
   assert.deepEqual((await call("/api/models")).json.models, [{ id: "m1", name: "m1" }, { id: "m3", name: "m3" }])
+})
+
+test("供应商图标：本地 SVG 和 PNG 可加载，目录中其他文件不公开", async () => {
+  const icons = new URL("../lib/provider-icons/", import.meta.url)
+  for (const file of fs.readdirSync(icons).filter((name) => /\.(svg|png)$/.test(name))) {
+    const response = await fetch(`http://127.0.0.1:${panel.port}/provider-icons/${file}`)
+    assert.equal(response.status, 200, file)
+    assert.equal(response.headers.get("content-type"), file.endsWith(".png") ? "image/png" : "image/svg+xml")
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), fs.readFileSync(new URL(file, icons)))
+  }
+  assert.equal((await call("/provider-icons/LICENSE")).status, 404)
+})
+
+test("供应商图标：按宿主配置显示自定义图片，文件缺失、越界、内容不符时回退", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-icons-"))
+  const target = await startPanel({ port: 0, gateway: `http://127.0.0.1:${gwPort}`, dir: home, magpie: FAKE_CLI })
+  servers.push(target.server)
+  const png = fs.readFileSync(new URL("../lib/provider-icons/zcode.png", import.meta.url))
+  const file = createHash("sha256").update(png).digest("hex").slice(0, 16) + ".png"
+  fs.mkdirSync(path.join(home, "icons"))
+  const image = path.join(home, "icons", file)
+  const icons = async (icon) => {
+    const providers = [{ id: "p1", icon, privateField: "fixture-private" }, { id: "p3", icon: "deepmind-color" }, { id: "newapi", icon: "generic" }]
+    fs.writeFileSync(path.join(home, "providers.json"), JSON.stringify({ providers }))
+    const reply = await call("/api/providers", { target })
+    assert.equal(reply.status, 200)
+    assert.ok(!reply.text.includes("fixture-private"))
+    return Object.fromEntries(reply.json.providers.map((p) => [p.id, p.iconUrl]))
+  }
+  assert.equal((await icons(`file:${file}`)).p1, null)
+  fs.writeFileSync(image, png)
+  assert.deepEqual(await icons(`file:${file}`), {
+    p1: `data:image/png;base64,${png.toString("base64")}`, p3: "/provider-icons/deepmind-color.svg", newapi: null,
+  })
+  // 网关传来的供应商 ID 即使看起来像文件名，也不代表宿主给它设置了图标。
+  USAGE.providers.push({ id: `file:${file}`, calls: 0 })
+  try {
+    assert.equal((await icons(`file:${file}`))[`file:${file}`], null)
+  } finally {
+    USAGE.providers.pop()
+  }
+  assert.equal((await icons(`file:../icons/${file}`)).p1, null)
+  fs.writeFileSync(image, "invalid")
+  assert.equal((await icons(`file:${file}`)).p1, null)
+  assert.equal((await call(`/provider-icons/${file}`, { target })).status, 404)
 })
 
 test("供应商指纹检测：后台检查参考库，更新失败不阻塞本地评分", async () => {

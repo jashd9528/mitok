@@ -1,6 +1,6 @@
 {
   "name": "mitok",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "magpie tool plugin: verify which LLM actually serves an endpoint via model fingerprint detection, kept in sync with upstream Dubias (lmfpd)",
   "type": "module",
   "main": "./index.mjs",
@@ -38,16 +38,27 @@
     },
     "page": {
       "title": "mitok",
-      "titles": { "zh": "mitok 面板", "zh-TW": "mitok 面板" },
+      "titles": {
+        "zh": "mitok 面板",
+        "zh-TW": "mitok 面板"
+      },
       "file": "page/index.html",
       "icon": "page/icon.svg",
-      "service": { "port": 3516, "option": "port" }
+      "service": {
+        "port": 3516,
+        "option": "port"
+      }
     },
     "hooks": "./mitok.hooks.mjs",
     "permissions": [],
-    "options": { "port": 3516, "gateway": "http://127.0.0.1:3425", "gatewayKey": "", "magpie": "magpie" }
+    "options": {
+      "port": 3516,
+      "gateway": "http://127.0.0.1:3425",
+      "gatewayKey": "",
+      "magpie": "magpie"
+    }
   },
   "dependencies": {
-    "lmfpd": "0.0.1796750930111"
+    "lmfpd": "0.0.1797016984230"
   }
 }

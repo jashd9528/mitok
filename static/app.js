@@ -1,4 +1,4 @@
-// mitok 面板前端：数据都走同源 /api/*，带页面里的口令认证；上游给的文本一律按纯文本渲染。
+// mitok 面板前端：数据都走面板服务的 api/*，带页面里的口令认证；上游给的文本一律按纯文本渲染。
 // CSP 不放行内联样式属性，动效只用 class 和经 CSSOM 设置的 CSS 变量。
 const token = document.querySelector('meta[name="mitok-token"]').content
 const root = document.documentElement
@@ -26,8 +26,11 @@ function h(tag, props = {}, ...children) {
   return el
 }
 
+// 桌面版的服务在根目录，Magpie Web 通过子目录代理。自定义图标的 data: 地址保持原样。
+const serviceUrl = (url) => url.startsWith("/") ? "." + url : url
+
 async function api(url, init = {}) {
-  const res = await fetch(url, { ...init, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" } })
+  const res = await fetch(serviceUrl(url), { ...init, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" } })
   const body = await res.json()
   if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
   return body
@@ -754,7 +757,7 @@ function providerMark(id, iconUrl) {
   // 排行只提供 ID。供应商卡片使用本地图标，未收录的图标显示通用立方体。
   const cube = () => icon("M12 2 3 7v10l9 5 9-5V7L12 2Z", "m3 7 9 5 9-5M12 12v10")
   const mark = iconUrl === undefined ? (Array.from(id)[0] || "·").toUpperCase()
-    : iconUrl ? h("img", { src: iconUrl, alt: "", onerror: (event) => event.target.replaceWith(cube()) }) : cube()
+    : iconUrl ? h("img", { src: serviceUrl(iconUrl), alt: "", onerror: (event) => event.target.replaceWith(cube()) }) : cube()
   return h("span", { class: "provider-icon", "data-brand": id.toLowerCase(), "aria-hidden": "true" }, mark)
 }
 

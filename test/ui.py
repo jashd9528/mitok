@@ -44,20 +44,27 @@ verdicts = iter(["match", "likely", "likely", "uncertain", "unlisted", "inconclu
                  "family", "mismatch", "failure", "match", "match", "pending"])
 detections = []
 pending = []
+service = "/_magpie/plugin/test/_magpie/service"
 
 
 def handle(route):
     req = route.request
     url = urlsplit(req.url)
-    if url.hostname != "mitok.localhost":
+    if url.hostname not in ("mitok.localhost", "magpie.localhost"):
         errors.append(url.hostname)
         return route.abort()
     path = url.path
     if path == "/host":
+        prefix = service if url.hostname == "magpie.localhost" else ""
         return route.fulfill(content_type="text/html", body=(
             '<style>html {color-scheme: dark} body {margin:0} iframe {width:100%;height:700px;border:0}</style>'
-            '<iframe sandbox="allow-scripts" src="/?theme=dark"></iframe>'
+            f'<iframe sandbox="allow-scripts" src="{prefix}/?theme=dark"></iframe>'
         ))
+    if url.hostname == "magpie.localhost":
+        if not path.startswith(service + "/"):
+            errors.append(path)
+            return route.abort()
+        path = path.removeprefix(service)
     if path in assets:
         file, mime = assets[path]
         return route.fulfill(body=(root / file).read_bytes(), content_type=mime + "; charset=utf-8")
@@ -258,6 +265,19 @@ with sync_playwright() as pw:
             panel.get_by_text("清空").click()
             expect(chips).to_be_hidden()
         print("PASS pickers: all 20 embedded filter menus opened and selected with the mouse")
+        page.goto("http://magpie.localhost/host")
+        frame.locator("[data-tab=providers]").click()
+        expect(frame.locator(".provider")).to_have_count(1)
+        logo = frame.locator(".provider-icon img")
+        expect(logo).to_have_js_property("complete", True)
+        assert logo.evaluate("img => img.naturalWidth > 0")
+        add.click()
+        choose(panel.locator("select[name=state]"), "off")
+        expect(frame.locator(".provider:visible")).to_have_count(0)
+        panel.get_by_text("清空").click()
+        expect(frame.locator(".provider:visible")).to_have_count(1)
+        assert not errors, errors
+        print("PASS Magpie Web: service-relative API, icon, filter and clear")
         page.clock.install(time=datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc))
         page.set_viewport_size({"width": 1440, "height": 900})
         page.goto("http://mitok.localhost/?theme=light")

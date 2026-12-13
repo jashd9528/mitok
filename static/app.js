@@ -93,7 +93,7 @@ const requestCells = (r) => [
   time(r.t),
   r.agent,
   r.provider,
-  r.account || "—",
+  sensitive(r.account || "—"),
   modelCell(r),
   chip(r.status, r.status >= 400 ? "bad" : ""),
   `${num(r.ms)} ms`,
@@ -102,94 +102,165 @@ const requestCells = (r) => [
   r.priced ? usd(r.cost) : chip("未定价", "warn"),
 ]
 
-// 明细类页面：先读一页，「加载更多」接着往后读
-async function pagedList(head, load) {
+// 所有翻页使用首次查询的条件快照。网关扫描游标与已显示条数分开，空的中间页也能继续。
+async function eventList(period, ui, errors) {
+  const path = errors ? "errors" : "requests"
+  const query = new URLSearchParams({ period, ...filters[path] })
+  const head = errors ? ["错误类型", "说明", ...REQUEST_HEAD] : REQUEST_HEAD
   const body = h("tbody")
-  const info = h("p", { class: "hint" })
+  const grid = table(head, [], body)
+  const info = h("p", { class: "hint", role: "status" })
   const more = h("button", { class: "more" }, "加载更多")
+  const loaded = []
+  const download = menuAction("导出已加载事件（JSON）", () => exportJSON(path, loaded))
+  ui.menu = [download]
+  if (!errors) {
+    const columns = h("details", {}, h("summary", { class: "columns-title" }, "显示列"))
+    head.forEach((name, i) => {
+      if (!i) return
+      const checkbox = h("input", { type: "checkbox" })
+      checkbox.checked = !hiddenColumns.has(i)
+      checkbox.onchange = () => {
+        if (checkbox.checked) hiddenColumns.delete(i)
+        else hiddenColumns.add(i)
+        for (const row of grid.querySelectorAll("tr")) row.cells[i].hidden = !checkbox.checked
+      }
+      columns.append(h("label", {}, checkbox, name))
+    })
+    ui.menu.unshift(columns)
+    for (const i of hiddenColumns) grid.querySelectorAll("th")[i].hidden = true
+  }
   let offset = 0
   const next = async () => {
-    const page = await load(offset)
-    body.append(...page.rows.map(tr))
-    offset = page.offset
-    info.textContent = page.info
-    more.hidden = page.done
-  }
-  more.addEventListener("click", () => next().catch(showError))
-  await next()
-  return [info, table(head, [], body), more]
-}
-
-// 只有校准后独占首位才放烟花。指纹只能比较参考库内的候选。
-const OUTCOME = { match: "ok", likely: "unsure", uncertain: "unsure", family: "off", mismatch: "off", unlisted: "unsure", inconclusive: "unsure" }
-const pct = (p) => (p >= 0.9995 ? "≈100%" : p >= 0.001 ? `${(p * 100).toFixed(1)}%` : "<0.1%")
-
-function fireworks(anchor, bursts) {
-  if (calm.matches) return
-  const r = anchor.getBoundingClientRect()
-  const fx = h("div", { class: "fx", "aria-hidden": "true" })
-  for (let b = 0; b < bursts; b++) {
-    const x = r.left + r.width / 2 + (b - (bursts - 1) / 2) * 110 + (Math.random() - 0.5) * 40
-    const y = Math.max(70, r.top - 120 - Math.random() * 80)
-    const hue = Math.floor(Math.random() * 360)
-    const launch = b * 0.3
-    const up = 0.45
-    const d = `${launch + up}s`
-    const rocket = h("s")
-    setVars(rocket, { "--x": `${x}px`, "--y0": `${r.top}px`, "--rise": `${y - r.top}px`, "--c": `hsl(${hue} 95% 70%)`, "--d0": `${launch}s`, "--up": `${up}s` })
-    const ring = h("b")
-    setVars(ring, { "--x": `${x}px`, "--y": `${y}px`, "--c": `hsl(${hue} 95% 70%)`, "--d": d })
-    fx.append(rocket, ring)
-    for (let i = 0; i < 30; i++) {
-      const a = (i / 30) * Math.PI * 2 + Math.random() * 0.2
-      const dist = 60 + Math.random() * 55
-      const spark = h("i")
-      setVars(spark, {
-        "--x": `${x}px`,
-        "--y": `${y}px`,
-        "--dx": `${Math.cos(a) * dist}px`,
-        "--dy": `${Math.sin(a) * dist}px`,
-        "--c": `hsl(${hue + Math.random() * 60 - 30} 95% ${60 + Math.random() * 20}%)`,
-        "--d": d,
-      })
-      fx.append(spark)
+    more.disabled = true
+    more.classList.add("busy")
+    try {
+      const page = await api(`/api/${path}?${query}&offset=${offset}&limit=100`)
+      for (const r of page.rows) {
+        const cells = requestCells(r)
+        if (errors) cells.unshift(chip(r.errType || "—", "bad"), sensitive(r.err || "—"))
+        const row = tr(cells)
+        if (!errors) for (const i of hiddenColumns) row.cells[i].hidden = true
+        body.append(row)
+        loaded.push(r)
+      }
+      if (offset) more.dataset.loaded = "true"
+      offset = page.scanned
+      download.disabled = !loaded.length
+      more.hidden = offset >= page.total
+      info.textContent = `已扫描 ${num(offset)} / ${num(page.total)} 条请求，${more.hidden ? "共匹配" : "已匹配"} ${num(loaded.length)} 条`
+      if (!more.hidden && !page.rows.length) info.textContent += "，可继续加载"
+    } finally {
+      more.disabled = false
+      more.classList.remove("busy")
     }
   }
-  document.body.append(fx)
-  setTimeout(() => fx.remove(), 3200)
-  return fx
+  more.addEventListener("click", () => next().catch((e) => { if (more.isConnected) showError(e) }))
+  await next()
+  return [info, grid, more]
+}
+const hiddenColumns = new Set()
+
+// 七种状态使用独立的图形和动效，判定、名次只取服务端结果。
+const SIGNALS = {
+  match: ["M5 12l5 5L20 6"],
+  likely: ["M3 20V10h5v10", "M10 20V4h5v16", "M17 20v-6h4v6"],
+  family: ["M12 21v-5C12 10 5 14 5 7V3m-3 3 3-3 3 3", "M12 16c0-6 7-2 7-9V3m-3 3 3-3 3 3"],
+  mismatch: ["M2 12h4l3-8 2 6", "M13 14l2 6 3-8h4", "M15 3 9 21"],
+  uncertain: ["M7 8a5 5 0 1 1 8 4c-2 1-3 2-3 4M12 20h.01"],
+  unlisted: ["M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6"],
+  inconclusive: ["M2 12h5l2-8 4 16 2-8h7", "M12 5v9m0 5h.01"],
+}
+const pct = (p) => (p >= 0.9995 ? "≈100%" : p >= 0.001 ? `${(p * 100).toFixed(1)}%` : "<0.1%")
+
+// 烟花跟随结果卡片，不依赖测试按钮的视口位置；卡片销毁时一起清除。
+function fireworks(head) {
+  const fx = h("div", { class: "fx", "aria-hidden": "true" })
+  for (const [i, x] of [50, 22, 78].entries()) {
+    const burst = h("div", { class: "burst" }, h("s"), h("b"))
+    setVars(burst, { "--x": x + "%", "--y": i ? "47%" : "30%", "--delay": i * 0.36 + "s", "--hue": [164, 43, 204][i] })
+    for (let j = 0; j < 24; j++) {
+      const angle = j * Math.PI / 12
+      const radius = j % 2 ? 40 : 68
+      const spark = h("i")
+      setVars(spark, { "--dx": `${Math.cos(angle) * radius}px`, "--dy": `${Math.sin(angle) * radius}px` })
+      burst.append(spark)
+    }
+    fx.append(burst)
+  }
+  head.append(fx)
+  setTimeout(() => fx.remove(), 2600)
 }
 
-// 所填模型名拆成一个个字，各自往下掉、转一下、变淡
-const shards = (text) =>
-  [...text].map((ch) => {
-    const s = h("span", { class: "shard" }, ch === " " ? "\u00a0" : ch)
-    setVars(s, { "--dx": `${(Math.random() - 0.5) * 24}px`, "--dy": `${14 + Math.random() * 22}px`, "--rot": `${(Math.random() - 0.5) * 80}deg` })
-    return s
-  })
+function playVerdict(head) {
+  const out = head.parentElement
+  head.querySelector(".fx")?.remove()
+  out.classList.remove("playing")
+  void out.offsetWidth
+  out.classList.add("playing")
+  head.querySelector("button").setAttribute("aria-label", "重播动画")
+  if (head.dataset.kind === "match") fireworks(head)
+}
 
-function showVerdict(item, out, model, r) {
-  const kind = OUTCOME[r.kind]
-  const head = h("div", { class: "verdict-head" })
-  if (kind === "ok") {
-    head.append(chip(r.label), h("span", {}, r.text))
-  } else if (kind === "off") {
-    head.append(chip(r.label, "bad"), h("span", { class: "claimed" }, shards(model)), h("b", { class: "actual" }, `指纹最接近：${r.top}`))
-    item.classList.remove("glitch")
-    void item.offsetWidth
-    item.classList.add("glitch")
-  } else {
-    head.append(h("span", { class: "huh" }, "?"), chip(r.label, "warn"))
+// 检测可能耗时一分钟。等用户看到结果再开始计时，减少动态效果也照常收起。
+const pendingVerdicts = new Map()
+const onScreen = new IntersectionObserver((entries) => {
+  for (const { target, intersectionRatio } of entries) {
+    if (intersectionRatio >= 0.5 && target.isConnected && !document.hidden) {
+      pendingVerdicts.get(target)?.()
+    }
   }
-  item.classList.add(kind)
-  out.replaceChildren(
-    h("small", {}, `检测模型：${model}`),
-    head,
-    ...(kind === "ok" ? [] : [h("small", {}, r.text)]),
-    ...r.ranking.map((x, i) => h("div", { class: "rank" }, h("span", { title: x.model }, `${i + 1}. ${x.model}`), x.probability === null ? null : [bar(x.probability), h("small", {}, pct(x.probability))])),
-    h("small", { class: "hint" }, `有效回答 ${r.used} 份 · 用时 ${(r.elapsedMs / 1000).toFixed(1)}s · ${r.probability === null ? "未校准，建议复检" : `首位候选置信度 ${pct(r.probability)}`} · 参考库内排序，不是身份证明`),
-  )
-  out.hidden = false
+}, { threshold: 0.5 })
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return onScreen.disconnect()
+  for (const head of pendingVerdicts.keys()) onScreen.observe(head)
+})
+
+function showVerdict(out, model, r, onDisplay) {
+  const head = h("div", { class: "verdict-head", "data-kind": r.kind })
+  const symbol = h("span", { class: "verdict-symbol", "aria-hidden": "true" }, icon(...SIGNALS[r.kind]))
+  const caption = h("div", { class: "verdict-caption" }, h("strong", {}, r.label))
+  if (r.kind === "family" || r.kind === "mismatch") {
+    const fragments = [...model].map((ch, i) => {
+      const shard = h("span", { class: "shard" }, ch)
+      setVars(shard, { "--dx": (i % 5 - 2) * 7 + "px", "--dy": (i % 2 ? 20 : -16) + "px", "--rot": (i % 7 - 3) * 17 + "deg" })
+      return shard
+    })
+    caption.append(h("span", { class: "fracture", "aria-hidden": "true" }, fragments))
+  }
+  if (["family", "mismatch", "unlisted"].includes(r.kind)) {
+    caption.append(h("small", { class: "candidate", title: r.top }, `指纹最接近：${r.top}`))
+  }
+  if (r.kind === "likely" && r.claimedRank) caption.append(h("small", {}, `所选模型 · 第 ${r.claimedRank} 名`))
+  const present = (manual = false) => {
+    onScreen.unobserve(head)
+    pendingVerdicts.delete(head)
+    if (manual || !calm.matches) playVerdict(head)
+    onDisplay()
+  }
+  const replay = h("button", {
+    class: "icon-btn replay", type: "button", "aria-label": "播放动画", title: "播放动画，不重新检测",
+    onclick: () => present(true),
+  }, icon("M3 11a9 9 0 1 1 2 7M3 4v7h7", "M11 9l5 3-5 3z"))
+  head.append(symbol, caption, replay)
+  out.replaceChildren(h("small", {}, `检测模型：${model}`), head, h("small", { class: "reason" }, r.text))
+  if (r.kind !== "inconclusive") {
+    r.ranking.forEach((x, i) => {
+      const selected = r.kind === "likely" && i + 1 === r.claimedRank
+      out.append(h("div", { class: selected ? "rank requested" : "rank" },
+        h("span", { title: x.model }, `${i + 1}. ${x.model}`),
+        x.probability === null ? null : [bar(x.probability), h("small", {}, pct(x.probability))],
+      ))
+    })
+  }
+  if (r.elapsedMs != null) {
+    const stats = `有效回答 ${r.used} 份 · 用时 ${(r.elapsedMs / 1000).toFixed(1)}s`
+    const confidence = r.probability === null ? "未校准，建议复检" : `首位候选置信度 ${pct(r.probability)}`
+    out.append(h("small", { class: "hint" }, r.kind === "inconclusive" ? stats : `${stats} · ${confidence} · 参考库内排序，不是身份证明`))
+  }
+  pendingVerdicts.set(head, present)
+  if (!document.hidden) onScreen.observe(head)
 }
 
 // 每张卡片独立获取与检测模型，结果在操作区下方展开。
@@ -197,15 +268,35 @@ function providerTester(p) {
   const fetchBtn = h("button", { class: "mini" }, "获取模型")
   const pick = h("select", { "aria-label": `${p.name} 的模型` })
   const testBtn = h("button", { class: "mini primary" }, "测试")
+  const toggle = h("button", { class: "icon-btn", type: "button", "aria-controls": `verdict-${p.id}` })
   pick.hidden = testBtn.hidden = true
   const out = h("div", { class: "verdict", "aria-live": "polite" })
-  const item = h("div", { class: "tester" }, out)
-  let fx
+  const item = h("div", { class: "tester", id: `verdict-${p.id}` }, out)
+  let foldTimer
+  const setExpanded = (open) => {
+    clearTimeout(foldTimer)
+    if (!open) {
+      if (item.contains(document.activeElement)) toggle.focus({ preventScroll: true })
+      out.classList.remove("playing")
+      out.querySelector(".fx")?.remove()
+    }
+    item.hidden = !open
+    toggle.title = open ? "收起检测结果" : "展开检测结果"
+    toggle.setAttribute("aria-label", toggle.title)
+    toggle.setAttribute("aria-expanded", String(open))
+    toggle.replaceChildren(icon(open ? "M6 15l6-6 6 6" : "M6 9l6 6 6-6"))
+  }
+  toggle.addEventListener("click", () => setExpanded(item.hidden))
   const clear = () => {
-    fx?.remove()
-    item.classList.remove("ok", "off", "unsure", "glitch")
+    clearTimeout(foldTimer)
+    const head = out.querySelector(".verdict-head")
+    if (head) {
+      onScreen.unobserve(head)
+      pendingVerdicts.delete(head)
+    }
+    out.classList.remove("playing")
     out.replaceChildren()
-    item.hidden = true
+    toggle.hidden = item.hidden = true
   }
   clear()
   pick.addEventListener("change", () => {
@@ -253,27 +344,33 @@ function providerTester(p) {
     testBtn.textContent = "检测中"
     const tick = setInterval(() => (testBtn.textContent = `检测中 ${Math.round((Date.now() - started) / 1000)}s`), 1000)
     say(h("p", { class: "hint" }, `正在对 ${model} 跑指纹检测：3 个生成请求，约半分钟到一分钟。`))
+    let result
     try {
-      const result = await api("/api/detect", { method: "POST", body: JSON.stringify({ model }) })
-      if (!item.isConnected || pick.value !== model) return
-      showVerdict(item, out, model, result)
-      if (result.kind === "match") fx = fireworks(testBtn, 3)
+      result = await api("/api/detect", { method: "POST", body: JSON.stringify({ model }) })
     } catch (e) {
-      say(h("p", { class: "error" }, `检测失败：${e.message}`))
+      result = { kind: "inconclusive", label: "检测失败", text: e.message }
     } finally {
       clearInterval(tick)
       hold(false)
       testBtn.classList.remove("busy")
       testBtn.textContent = "测试"
     }
+    if (!item.isConnected || pick.value !== model) return
+    showVerdict(out, model, result, () => {
+      toggle.hidden = false
+      setExpanded(true)
+      foldTimer = setTimeout(() => {
+        setExpanded(false)
+        if (item.isConnected && filters.providers.verdict) currentUI.filter(filters.providers)
+      }, 5000)
+    })
   })
-  return [h("div", { class: "provider-tools" }, fetchBtn, pick, testBtn), item]
+  return [h("div", { class: "provider-tools" }, fetchBtn, pick, testBtn, toggle), item]
 }
 
 // —— API Key 页：管理操作都调本机 magpie gateway-key 命令行，每条要几秒 ——
 const PLAN_LABEL = { off: "不限制", day: "每日", week: "每周", month: "每月" }
 const CONCURRENCY = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-const keyView = { filter: "", hide: false } // 筛选词和「隐藏预览」跨刷新保留
 const EYE_ICON = ["M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z", "M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0"]
 
 function icon(...paths) {
@@ -361,7 +458,7 @@ function quotaCell(q, limit) {
 
 // 完整 Key 只在创建后显示这一次，面板不保存
 function newKeyDialog() {
-  const name = h("input", { maxlength: "64", placeholder: "不含空格，如 team-a", "aria-label": "名称" })
+  const name = h("input", { class: "sensitive", maxlength: "64", placeholder: "不含空格，如 team-a", "aria-label": "名称" })
   const readOnly = h("input", { type: "checkbox" })
   const reveal = h("div", { class: "reveal" })
   const err = h("p", { class: "error" })
@@ -386,7 +483,7 @@ function newKeyDialog() {
     try {
       const { key } = await api("/api/keys", { method: "POST", body: JSON.stringify({ name: name.value.trim(), readOnly: readOnly.checked }) })
       made = true
-      const out = h("input", { readonly: "", "aria-label": "完整 Key" })
+      const out = h("input", { class: "sensitive", readonly: "", "aria-label": "完整 Key" })
       out.value = key
       const cp = h("button", { onclick: () => copy(key, cp) }, "复制")
       reveal.replaceChildren(h("small", {}, "完整 Key 只显示这一次，关掉就看不到了："), h("span", { class: "inline" }, out, cp))
@@ -409,9 +506,228 @@ function newKeyDialog() {
   dlg.showModal()
 }
 
-// 「⋯」菜单点外面收起
-document.addEventListener("click", (e) => {
-  for (const m of document.querySelectorAll("details.menu[open]")) if (!m.contains(e.target)) m.open = false
+// 筛选条共用入口，只有调用方 Key 在三个用量视图间共享。查询条件只保留在当前面板会话。
+const filterAdd = document.getElementById("filter-add")
+const filterPanel = document.getElementById("filter-panel")
+const filterChips = document.getElementById("filter-chips")
+const privacy = document.getElementById("privacy")
+const pageMenu = document.getElementById("page-menu")
+const auto = document.getElementById("auto-refresh")
+const keyPages = ["overview", "requests", "errors"]
+const filters = { keys: {}, overview: {}, requests: {}, errors: {}, accounts: {}, providers: {}, settings: {} }
+const sensitive = (text) => h("span", { class: "sensitive" }, text)
+const contains = (text, word) => !word || String(text ?? "").toLowerCase().includes(word.toLowerCase())
+const optionsOf = (values) => Object.fromEntries([...new Set(values.filter(Boolean))].sort().map((v) => [v, v]))
+const keyOptions = (d) => Object.fromEntries([...d.keys, ...d.other].map((k) =>
+  [k.id, k.id === "none" ? "未绑定网关 Key" : [k.name, k.note, k.id].filter(Boolean).join(" · ")]))
+let callerLabels = {}
+let currentUI = {}
+let refreshTimer
+
+const eventFields = [
+  ["provider", "供应商"], ["model", "请求模型"], ["actualModel", "实际模型"], ["effort", "请求思考强度"],
+  ["account", "认证账号", "按脱敏显示值"], ["agent", "Agent"], ["status", "HTTP 状态码", "例如 429"],
+  ["change", "替换情况", { model: "模型有变化", effort: "仅思考强度", both: "两者均变化", same: "未替换", unknown: "证据不足" }],
+]
+
+function filterFields(ui) {
+  const caller = ["callerKey", "API Key", callerLabels]
+  switch (tab) {
+    case "keys": return [
+      ["q", "关键词", "名称 / ID / 备注 / 预览"], ["state", "状态", ui.states],
+      ["plan", "订阅计划", { ...PLAN_LABEL, custom: "自定义" }],
+      ["access", "访问权限", { full: "完整访问", "read-only": "只读" }],
+      ["concurrency", "并发限制", { limited: "已限制", free: "不限制" }],
+      ["route", "路由规则", { all: "全部开放", models: "指定模型", accounts: "指定账号" }],
+    ]
+    case "overview": return [caller]
+    case "requests": return [caller, ...eventFields, ["result", "请求结果", { ok: "成功", failed: "失败" }]]
+    case "errors": return [caller, ...eventFields, ["errorType", "错误类型", "例如 usage_limit"]]
+    case "accounts": return [
+      ["q", "关键词", "供应商 / 账号 / 计划"], ["provider", "供应商", ui.providers],
+      ["kind", "类别", ui.kinds], ["state", "启用状态", { on: "已启用", off: "未启用", unknown: "未知" }],
+      ["health", "额度查询", { ok: "正常", error: "有异常" }],
+    ]
+    case "providers": return [
+      ["q", "关键词", "供应商名称 / ID"], ["state", "状态", { on: "已启用", off: "未启用" }],
+      ["type", "接入方式", { key: "仅 API Key", account: "仅订阅账号", mixed: "混合接入", none: "未配置账号" }],
+      ["model", "模型", ui.models], ["usage", "调用情况", { used: "有调用", idle: "无调用", failed: "有失败" }],
+      ["verdict", "本次检测结果", { match: "匹配", likely: "进入前三", family: "同家族", mismatch: "不匹配", uncertain: "证据不足", unlisted: "未收录", inconclusive: "无法判定", pending: "未检测" }],
+    ]
+    default: return []
+  }
+}
+
+function drawChips() {
+  const values = filters[tab]
+  const chips = []
+  for (const [key, label, choices] of filterFields(currentUI)) {
+    const val = values[key]
+    if (!val) continue
+    const name = typeof choices === "object" && Object.hasOwn(choices, val) ? choices[val] : val
+    const hide = ["callerKey", "account", "q"].includes(key)
+    chips.push(h("button", {
+      type: "button", "aria-label": `移除筛选：${label}`,
+      onclick: () => {
+        const next = { ...values }
+        delete next[key]
+        applyFilters(next)
+      },
+    }, label + "：", h("span", { class: hide ? "sensitive" : "" }, name), icon("M6 6l12 12M18 6 6 18")))
+  }
+  filterChips.hidden = !chips.length
+  filterChips.replaceChildren(...chips, h("button", { onclick: () => applyFilters({}) }, "清除全部筛选"))
+}
+
+function closeFilters() {
+  filterPanel.hidden = true
+  filterAdd.setAttribute("aria-expanded", "false")
+  filterPanel.replaceChildren()
+}
+
+function applyFilters(next, editing = false) {
+  if (!editing) closeFilters()
+  filters[tab] = next
+  if (keyPages.includes(tab)) {
+    for (const name of keyPages) {
+      if (next.callerKey) filters[name].callerKey = next.callerKey
+      else delete filters[name].callerKey
+    }
+  }
+  drawChips()
+  if (currentUI.filter) currentUI.filter(next)
+  else render()
+}
+
+function formValues() {
+  return Object.fromEntries([...new FormData(filterPanel)].map(([k, v]) => [k, v.trim()]).filter(([, v]) => v))
+}
+
+filterAdd.addEventListener("click", async () => {
+  if (!filterPanel.hidden) return closeFilters()
+  pageMenu.open = false
+  filterPanel.hidden = false
+  filterAdd.setAttribute("aria-expanded", "true")
+  const local = Boolean(currentUI.filter)
+  const values = filters[tab]
+  const fields = filterFields(currentUI)
+  const keyOption = ([value, title], i) => h("option", { value },
+    root.classList.contains("masked") && value !== "none" ? "Key " + (i + 1) : title)
+  for (const [key, label, choices] of fields) {
+    const attrs = { name: key, "aria-label": "筛选：" + label }
+    if (["callerKey", "account", "q"].includes(key)) attrs.class = "sensitive"
+    const input = typeof choices === "object"
+      ? h("select", attrs, h("option", { value: "" }, "全部"), Object.entries(choices).map(key === "callerKey" ? keyOption : ([value, title]) => h("option", { value }, title)))
+      : h("input", { ...attrs, type: "search", autocomplete: "off", maxlength: 160, placeholder: choices || "输入关键词" })
+    if (key === "status") input.pattern = "[0-9]{3}"
+    if (input.tagName === "SELECT" && values[key] && !Object.hasOwn(choices, values[key])) {
+      input.append(key === "callerKey" ? keyOption([values[key], values[key]], input.length - 1) : h("option", { value: values[key] }, values[key]))
+    }
+    input.value = values[key] || ""
+    filterPanel.append(h("label", {}, label, input))
+  }
+  filterPanel.append(h("div", { class: "filter-actions" },
+    h("button", { type: "button", class: "mini", onclick: () => applyFilters({}) }, "清空"),
+    h("button", { class: "mini primary", type: "submit" }, local ? "完成" : "应用筛选")))
+  const select = filterPanel.elements.namedItem("callerKey")
+  if (!select) return filterPanel.querySelector("input,select").focus()
+  select.disabled = true
+  select.options[0].textContent = "正在读取 Key…"
+  try {
+    const data = await api(`/api/keys?period=${period}`)
+    if (!select.isConnected) return
+    callerLabels = keyOptions(data)
+    const current = values.callerKey
+    if (current && !Object.hasOwn(callerLabels, current)) callerLabels[current] = current
+    select.replaceChildren(h("option", { value: "" }, "全部"), ...Object.entries(callerLabels).map(keyOption))
+    select.value = current || ""
+    drawChips()
+  } catch (e) {
+    if (select.isConnected) filterPanel.append(h("p", { class: "error" }, "读取 Key 列表失败：" + e.message))
+  } finally {
+    select.options[0].textContent = "全部"
+    select.disabled = false
+    if (select.isConnected && document.activeElement === filterAdd) select.focus()
+  }
+})
+filterPanel.addEventListener("input", () => {
+  if (currentUI.filter) applyFilters(formValues(), true)
+})
+filterPanel.addEventListener("submit", (event) => {
+  event.preventDefault()
+  const next = formValues()
+  if (filterPanel.elements.namedItem("callerKey")?.disabled && filters[tab].callerKey) next.callerKey = filters[tab].callerKey
+  if (currentUI.filter) closeFilters()
+  else applyFilters(next)
+  filterAdd.focus()
+})
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return
+  if (pageMenu.open) {
+    pageMenu.open = false
+    pageMenu.querySelector("summary").focus()
+  } else if (!filterPanel.hidden) {
+    closeFilters()
+    filterAdd.focus()
+  }
+})
+
+privacy.append(icon(...EYE_ICON))
+privacy.addEventListener("click", () => {
+  const masked = root.classList.toggle("masked")
+  privacy.setAttribute("aria-pressed", String(masked))
+  privacy.replaceChildren(icon(...EYE_ICON, ...(masked ? ["M4 4l16 16"] : [])))
+  closeFilters()
+})
+
+// 定时刷新只读视图，不打断编辑、正在进行的检测或已展开的分页。
+function scheduleRefresh() {
+  clearTimeout(refreshTimer)
+  if (auto.hidden || !Number(auto.value) || document.hidden || reloadEl.classList.contains("spin")) return
+  refreshTimer = setTimeout(() => {
+    if (pageMenu.open || !filterPanel.hidden || view.querySelector(".busy, .tester:not([hidden]), .provider-tools select:not([hidden]), .more[data-loaded]")) {
+      scheduleRefresh()
+    } else render()
+  }, Number(auto.value) * 1000)
+}
+auto.addEventListener("change", () => {
+  auto.classList.toggle("active", auto.value !== "0")
+  scheduleRefresh()
+})
+document.addEventListener("visibilitychange", scheduleRefresh)
+
+function exportJSON(name, data) {
+  const json = JSON.stringify(data, null, 2)
+  // 宿主的 iframe 可能禁用下载，保留可手动复制的 JSON。
+  if (window.self !== window.top) {
+    const output = h("textarea", { readonly: "", class: "sensitive", "aria-label": "导出内容", rows: 10 })
+    output.value = json
+    const cp = h("button", { onclick: () => copy(json, cp) }, "复制")
+    const dlg = h("dialog", { class: "glass" }, h("h3", {}, `mitok-${name}.json`), output,
+      h("div", { class: "actions" }, cp, h("button", { onclick: () => dlg.close() }, "关闭")))
+    dlg.addEventListener("close", () => dlg.remove())
+    document.body.append(dlg)
+    dlg.showModal()
+    output.select()
+    return
+  }
+  const url = URL.createObjectURL(new Blob([json], { type: "application/json" }))
+  const link = h("a", { href: url, download: `mitok-${name}.json` })
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function menuAction(label, work) {
+  return h("button", { type: "button", onclick: () => { pageMenu.open = false; work() } }, label)
+}
+
+function drawMenu() {
+  const items = currentUI.menu || []
+  pageMenu.hidden = !items.length
+  pageMenu.querySelector(".pop").replaceChildren(...items)
+}
+document.addEventListener("click", (event) => {
+  if (!pageMenu.contains(event.target)) pageMenu.open = false
 })
 
 // 排行与供应商使用同一个本地字标，不向外部图标服务发送模型或供应商 ID。
@@ -421,7 +737,7 @@ function providerMark(id) {
 }
 
 const PAGES = {
-  async keys(period) {
+  async keys(period, ui) {
     const d = await api(`/api/keys?period=${period}`)
     const keyApi = (id, action, method, body) => api(`/api/keys/${id}${action ? `/${action}` : ""}`, { method, body: JSON.stringify(body) })
     const unrestricted = (v) => v === "-" || v === "all"
@@ -433,10 +749,10 @@ const PAGES = {
 
     const rows = d.keys.map((k, i) => {
       const pick = h("input", { type: "checkbox", "aria-label": `选择 ${k.name}` })
-      const preview = h("code")
-      const note = h("small", { class: "note" }, k.note)
+      const preview = h("code", { class: "sensitive" }, k.preview)
+      const note = h("small", { class: "note sensitive" }, k.note)
       note.hidden = !k.note
-      const copyId = h("button", { class: "mini", title: "复制 ID", onclick: () => copy(k.id, copyId) }, k.id)
+      const copyId = h("button", { class: "mini sensitive", title: "复制 ID", onclick: () => copy(k.id, copyId) }, k.id)
 
       // 订阅计划：一个按日/周/月的额度；magpie 里配了别的写法就显示原文，选了别的计划才覆盖
       const plan = h(
@@ -471,7 +787,7 @@ const PAGES = {
 
       // 路由规则：可用模型和账号，空着就是全部
       const models = h("input", { placeholder: "全部，或 供应商/模型、供应商/*", "aria-label": "可用模型" })
-      const accounts = h("input", { placeholder: "全部，或 供应商/账号", "aria-label": "可用账号" })
+      const accounts = h("input", { class: "sensitive", placeholder: "全部，或 供应商/账号", "aria-label": "可用账号" })
       const fields = { models, accounts }
       for (const [name, input] of Object.entries(fields)) {
         input.defaultValue = unrestricted(k[name]) ? "" : k[name]
@@ -481,7 +797,7 @@ const PAGES = {
         )
         if (input.readOnly) input.title = "无法解析此规则，请在 Magpie 中修改"
       }
-      const routeView = h("div", { class: "route" }, h("small", {}, `模型：${shown(k.models)}`), h("small", {}, `账号：${shown(k.accounts)}`))
+      const routeView = h("div", { class: "route" }, h("small", {}, `模型：${shown(k.models)}`), h("small", { class: "sensitive" }, `账号：${shown(k.accounts)}`))
       const actions = h("span", { class: "inline" })
       const routeEdit = h("div", { class: "route" }, models, accounts, actions)
       const updateSave = () => {
@@ -538,7 +854,7 @@ const PAGES = {
       })
       concN.addEventListener("change", () => concN.value && setConc(Number(concN.value)))
 
-      const noteIn = h("input", { maxlength: "200", placeholder: "备注（200 字内）", "aria-label": "备注" })
+      const noteIn = h("input", { class: "sensitive", maxlength: "200", placeholder: "备注（200 字内）", "aria-label": "备注" })
       noteIn.value = k.note
       const noteSave = h("button", { class: "mini primary", onclick: () => busy(noteSave, () => keyApi(k.id, "note", "PUT", { note: noteIn.value })) }, "保存")
       const noteBox = h("span", { class: "inline" }, noteIn, noteSave)
@@ -551,7 +867,7 @@ const PAGES = {
       const cells = [
         pick,
         i + 1,
-        h("div", { class: "keycell" }, h("b", {}, k.name), preview, copyId, note, noteBox),
+        h("div", { class: "keycell" }, h("b", { class: "sensitive" }, k.name), preview, copyId, note, noteBox),
         h("div", { class: "inline" }, plan, tokens, cost, savePlan, k.quota.plan === "custom" ? h("small", {}, k.limit) : null),
         h("div", { class: "inline" }, routeView, routeEdit, routeBtns),
         h("div", { class: "inline" }, conc, concN),
@@ -560,127 +876,108 @@ const PAGES = {
         h(
           "div",
           { class: "inline" },
-          confirmBtn("重置", () => keyApi(k.id, "reset", "POST")),
+          k.quota.plan === "off" ? null : confirmBtn("重置额度", () => keyApi(k.id, "reset", "POST")),
           d.canNote ? h("button", { class: "mini", onclick: toggleNote }, "备注") : null,
           confirmBtn("删除", () => keyApi(k.id, "", "DELETE"), "mini danger"),
         ),
       ]
-      return { k, pick, preview, row: h("tr", {}, cells.map((c) => h("td", {}, c))) }
+      return { k, pick, row: h("tr", {}, cells.map((c) => h("td", {}, c))) }
     })
 
-    // 筛选（名称 / ID / 备注）和隐藏预览都在本地做，不重读
-    const filterIn = h("input", { type: "search", placeholder: "名称 / ID / 备注", "aria-label": "筛选" })
-    filterIn.value = keyView.filter
-    filterIn.hidden = !keyView.filter
-    const applyView = () => {
-      const q = keyView.filter.trim().toLowerCase()
-      for (const r of rows) {
-        r.row.hidden = Boolean(q) && ![r.k.name, r.k.id, r.k.note].some((s) => s.toLowerCase().includes(q))
-        r.preview.textContent = keyView.hide ? "••••••••" : r.k.preview
-      }
-      syncSelection()
-    }
-    filterIn.addEventListener("input", () => {
-      keyView.filter = filterIn.value
-      applyView()
-    })
-    const filterBtn = h(
-      "button",
-      {
-        onclick: () => {
-          if (filterIn.hidden || filterIn.value) {
-            filterIn.hidden = false
-            filterIn.focus()
-          } else filterIn.hidden = true
-        },
-      },
-      "+ 筛选",
-    )
-    const eyeIcon = () => icon(...EYE_ICON, ...(keyView.hide ? ["M4 4l16 16"] : []))
-    const eye = h(
-      "button",
-      {
-        class: "icon-btn",
-        title: "显示 / 隐藏 Key 预览",
-        "aria-label": "显示 / 隐藏 Key 预览",
-        onclick: () => {
-          keyView.hide = !keyView.hide
-          eye.replaceChildren(eyeIcon())
-          applyView()
-        },
-      },
-      eyeIcon(),
-    )
-
-    // ⋯ 菜单：导入备注、重置可见范围内的额度。
-    const file = h("input", { type: "file", accept: ".json,application/json" })
-    file.hidden = true
-    const importBtn = h("button", { onclick: () => file.click() }, "导入备注")
+    const all = h("input", { type: "checkbox", "aria-label": "全选" })
+    const batch = h("div", { class: "batch" })
+    const count = h("small")
+    const heading = h("div", { class: "section-head" }, h("h3", {}, "API Key", count),
+      d.manageError ? null : h("button", { class: "primary", onclick: newKeyDialog }, "+ 新建 Key"))
+    const grid = table([all, "#", "API Key", "订阅计划", "路由规则", "并发限制", "订阅额度", "状态", "操作"], [], h("tbody", {}, rows.map((r) => r.row)))
+    grid.classList.add("keys")
+    const noMatch = h("p", { class: "glass empty" }, "没有符合条件的 Key。")
+    const usage = h("div", { class: "key-usage" })
+    const file = h("input", { type: "file", accept: ".json,application/json", hidden: "" })
+    const importBtn = h("button", { onclick: () => file.click() }, "导入备注文件")
     file.addEventListener("change", () => {
       const f = file.files[0]
+      file.value = ""
       if (f) busy(importBtn, async () => api("/api/notes", { method: "POST", body: JSON.stringify({ notes: JSON.parse(await f.text()) }) }))
     })
-    const pop = h("div", { class: "glass pop" })
-    const syncSelection = () => {
-      const visible = rows.filter((r) => !r.row.hidden)
-      const selected = visible.filter((r) => r.pick.checked)
-      all.disabled = !visible.length
-      all.checked = visible.length > 0 && selected.length === visible.length
-      all.indeterminate = selected.length > 0 && !all.checked
-      // 筛选或勾选改变时重建确认按钮，第二次点击只作用于第一次提示的那一批。
-      const targets = selected.length ? selected : visible
-      const scope = selected.length ? "选中" : keyView.filter.trim() ? "筛选结果" : "全部"
-      const reset = confirmBtn(`重置${scope}（${targets.length}）`, async () => {
-        for (const r of targets) await keyApi(r.k.id, "reset", "POST")
-      }, "")
-      reset.disabled = !targets.length
-      pop.replaceChildren(...(d.canNote ? [importBtn] : []), reset)
+    const notes = Object.fromEntries(d.keys.filter((k) => k.note).map((k) => [k.id, k.note]))
+    const exportBtn = menuAction("导出备注文件", () => exportJSON("key-notes", notes))
+    exportBtn.disabled = !Object.keys(notes).length
+    const actions = d.canNote ? [importBtn, exportBtn, file] : []
+    const visible = () => rows.filter((r) => !r.row.hidden)
+    let resetting = false
+    const resetButton = (scope, list) => {
+      const ids = list.filter(({ k }) => k.quota.plan !== "off").map(({ k }) => k.id)
+      const button = confirmBtn(`重置${scope}额度（${ids.length}）`, async () => {
+        resetting = true
+        try {
+          for (const id of ids) await keyApi(id, "reset", "POST")
+        } finally {
+          resetting = false
+          if (currentUI === ui) syncSelection()
+        }
+      }, "mini danger")
+      button.disabled = resetting || !ids.length
+      button.title = ids.length ? "仅重置有额度限制的 Key，不清除历史用量" : "没有可重置额度的 Key"
+      return button
     }
-    const menu = h("details", { class: "menu" }, h("summary", { title: "更多", "aria-label": "更多" }, "⋯"), pop, file)
-
-    const toolbar = h(
-      "div",
-      { class: "glass toolbar" },
-      filterBtn,
-      filterIn,
-      h("span", { class: "grow" }),
-      eye,
-      menu,
-      d.manageError ? null : h("button", { class: "primary", onclick: newKeyDialog }, "+ 新建 Key"),
-    )
-    const all = h("input", {
-      type: "checkbox",
-      "aria-label": "全选",
-      onchange: () => {
-        for (const r of rows) if (!r.row.hidden) r.pick.checked = all.checked
-        syncSelection()
-      },
-    })
+    const syncSelection = () => {
+      const shown = visible()
+      const selected = shown.filter((r) => r.pick.checked)
+      all.disabled = !shown.length
+      all.checked = shown.length > 0 && selected.length === shown.length
+      all.indeterminate = selected.length > 0 && !all.checked
+      batch.hidden = !selected.length
+      // 勾选与筛选变化时重建二次确认，隐藏的行永远不进入操作范围。
+      batch.replaceChildren(h("span", {}, `已选 ${selected.length} 个 Key`), resetButton("选中", selected),
+        h("button", { class: "mini", onclick: () => { all.checked = false; all.onchange() } }, "取消选择"))
+      const scoped = Object.keys(filters.keys).length > 0
+      ui.menu = [...actions]
+      if (rows.length && !selected.length) ui.menu.push(resetButton(scoped ? "筛选结果" : "全部", shown))
+      if (currentUI === ui) drawMenu()
+    }
+    all.onchange = () => {
+      for (const r of visible()) r.pick.checked = all.checked
+      syncSelection()
+    }
     for (const r of rows) r.pick.addEventListener("change", syncSelection)
-    const body = h("tbody", {}, rows.map((r) => r.row))
-    applyView()
-    const grid = table([all, "#", "API Key", "订阅计划", "路由规则", "并发限制", "订阅额度", "状态", "操作"], [], body)
-    grid.classList.add("keys")
-    const used = [...d.keys.filter((k) => k.usage).map((k) => ({ ...k.usage, id: k.id, name: k.name })), ...d.other]
+    ui.states = optionsOf(d.keys.map((k) => k.state))
+    ui.filter = (f) => {
+      for (const { k, row, pick } of rows) {
+        const anyModel = unrestricted(k.models)
+        const anyAccount = unrestricted(k.accounts)
+        row.hidden = !contains([k.name, k.id, k.note, k.preview].join(" "), f.q) ||
+          Boolean(f.state && k.state !== f.state || f.plan && k.quota.plan !== f.plan ||
+            f.access && k.access !== f.access || f.concurrency && (k.concurrency != null) !== (f.concurrency === "limited") ||
+            f.route === "all" && !(anyModel && anyAccount) || f.route === "models" && anyModel || f.route === "accounts" && anyAccount)
+        if (row.hidden) pick.checked = false
+      }
+      const shown = visible()
+      count.textContent = shown.length === rows.length ? num(rows.length) : `${shown.length} / ${rows.length}`
+      noMatch.hidden = !rows.length || shown.length > 0
+      grid.hidden = !shown.length
+      const other = Object.keys(f).some((k) => k !== "q") ? [] : d.other.filter((u) =>
+        contains([u.id, u.name, u.id === "none" ? "未绑定网关 Key" : ""].join(" "), f.q))
+      const used = [...shown.filter(({ k }) => k.usage).map(({ k }) => ({ ...k.usage, id: k.id, name: k.name })), ...other]
+      usage.replaceChildren(used.length ? table(
+        ["Key", "ID", "调用", "失败", "输入", "输出", "网关费用", "网关未定价调用"],
+        used.map((u) => [u.id === "none" ? "未绑定网关 Key" : sensitive(u.name || "—"), sensitive(u.id),
+          num(u.calls), num(u.errors), num(u.input), num(u.output), usd(u.cost), num(u.unpriced)]),
+      ) : h("p", { class: "glass empty" }, "当前时段和筛选条件下没有用量。"))
+      syncSelection()
+    }
     return [
-      toolbar,
+      heading, batch,
       d.manageError
-        ? h("p", { class: "glass error" }, `读不到 magpie 的 Key 列表：${d.manageError}。如果是找不到 magpie 命令，把插件选项 magpie 设成 magpie 程序的完整路径，再重载插件。下面的用量不受影响。`)
-        : rows.length
-          ? grid
-          : h("p", { class: "glass" }, "magpie 里还没有网关 Key，点右上角「+ 新建 Key」创建。"),
-      h("h3", {}, "用量（所选时段）"),
-      used.length
-        ? table(
-            ["Key", "ID", "调用", "失败", "输入", "输出", "网关费用", "网关未定价调用"],
-            used.map((u) => [u.name || "—", u.id, num(u.calls), num(u.errors), num(u.input), num(u.output), usd(u.cost), num(u.unpriced)]),
-          )
-        : h("p", { class: "glass" }, "这段时间没有按网关 Key 记下的调用。"),
+        ? h("p", { class: "glass error" }, `读不到 Magpie 的 Key 列表：${d.manageError}。请检查插件选项中的 magpie 程序路径。下面的用量不受影响。`)
+        : rows.length ? grid : h("p", { class: "glass" }, "Magpie 里还没有网关 Key，点右上角「+ 新建 Key」创建。"),
+      noMatch, h("h3", {}, "用量", h("small", {}, "所选时段")), usage,
     ]
   },
 
-  async overview(period) {
-    const d = await api(`/api/overview?period=${period}`)
+  async overview(period, ui) {
+    const d = await api(`/api/overview?${new URLSearchParams({ period, ...filters.overview })}`)
+    ui.menu = [menuAction("导出分析数据（JSON）", () => exportJSON("overview", d))]
     const max = Math.max(1, ...d.categories.map((c) => c.tokens ?? 0))
     const top = d.models.toSorted((a, b) => b.calls - a.calls).slice(0, 5)
     return [
@@ -733,75 +1030,83 @@ const PAGES = {
     ]
   },
 
-  requests: (period) =>
-    pagedList(REQUEST_HEAD, async (offset) => {
-      const d = await api(`/api/requests?period=${period}&offset=${offset}&limit=100`)
-      const end = offset + d.rows.length
-      return { rows: d.rows.map(requestCells), offset: end, done: end >= d.total || !d.rows.length, info: `共 ${num(d.total)} 条，已显示 ${num(end)} 条` }
-    }),
+  requests: (period, ui) => eventList(period, ui, false),
+  errors: (period, ui) => eventList(period, ui, true),
 
-  errors(period) {
-    let found = 0
-    return pagedList(["错误类型", "说明", ...REQUEST_HEAD], async (offset) => {
-      const d = await api(`/api/errors?period=${period}&offset=${offset}`)
-      found += d.rows.length
-      return {
-        rows: d.rows.map((r) => [chip(r.errType || "—", "bad"), r.err || "—", ...requestCells(r)]),
-        offset: d.scanned,
-        done: d.scanned >= d.total,
-        info: `已扫描 ${num(d.scanned)} / ${num(d.total)} 条请求，找到 ${num(found)} 条失败`,
-      }
-    })
-  },
-
-  async accounts() {
+  async accounts(period, ui) {
     const d = await api("/api/accounts")
-    if (!d.accounts.length) return [h("p", { class: "glass" }, "magpie 上还没有登录的订阅账号。")]
-    return [
-      h(
-        "div",
-        { class: "accounts" },
-        d.accounts.map((a) =>
-          h(
-            "div",
-            { class: a.error ? "glass account bad" : "glass account" },
-            h("b", {}, `${a.name} · ${a.user || "—"}`),
-            h("small", {}, [a.plan, a.kind, a.lastServedAt ? `最近使用 ${time(a.lastServedAt)}` : ""].filter(Boolean).join(" · ")),
-            a.error ? h("p", { class: "error" }, a.error) : null,
-            a.windows.map((w) =>
-              h(
-                "div",
-                { class: "window" },
-                h("span", {}, w.name),
-                h("span", {}, w.display || (w.remaining === null ? "—" : `剩 ${w.remaining}`)),
-                h("small", {}, w.resetsAt ? `${time(w.resetsAt)} 重置` : ""),
-              ),
-            ),
-          ),
-        ),
-      ),
-    ]
+    ui.providers = optionsOf(d.accounts.map((a) => a.provider))
+    ui.kinds = optionsOf(d.accounts.map((a) => a.kind))
+    const grid = h("div", { class: "accounts" })
+    const empty = h("p", { class: "glass empty" }, d.accounts.length ? "没有匹配的认证文件。" : "Magpie 上还没有登录的订阅账号。")
+    const count = h("small")
+    const state = (a) => a.enabled == null ? "unknown" : a.enabled ? "on" : "off"
+    for (const a of d.accounts) {
+      grid.append(h("div", { class: a.error ? "glass account bad" : "glass account" },
+        h("b", {}, a.name, " · ", sensitive(a.user || "—")),
+        h("small", {}, [a.plan, a.kind, { on: "已启用", off: "未启用", unknown: "状态未知" }[state(a)],
+          a.lastServedAt ? `最近使用 ${time(a.lastServedAt)}` : ""].filter(Boolean).join(" · ")),
+        a.error ? h("p", { class: "error sensitive" }, a.error) : null,
+        a.windows.map((w) => h("div", { class: "window" },
+          h("span", {}, w.name), h("span", {}, w.display || (w.remaining === null ? "—" : `剩 ${w.remaining}`)),
+          h("small", {}, w.resetsAt ? `${time(w.resetsAt)} 重置` : ""))),
+      ))
+    }
+    ui.menu = [menuAction("仅看额度查询异常", () => applyFilters({ ...filters.accounts, health: "error" }))]
+    ui.filter = (f) => {
+      const hits = d.accounts.filter((a, i) => {
+        const match = contains([a.name, a.provider, a.plan, a.user].join(" "), f.q) && (!f.provider || f.provider === a.provider) &&
+          (!f.kind || f.kind === a.kind) && (!f.state || f.state === state(a)) && (!f.health || (f.health === "error") === Boolean(a.error))
+        grid.children[i].hidden = !match
+        return match
+      })
+      count.textContent = num(hits.length)
+      empty.hidden = hits.length > 0
+    }
+    return [h("h3", {}, "认证文件", count), ...(d.statusError ? [h("p", { class: "error" }, "账号状态读取失败：" + d.statusError)] : []), grid, empty]
   },
 
-  async providers(period) {
+  async providers(period, ui) {
     const d = await api(`/api/providers?period=${period}`)
+    const count = h("small")
+    const empty = h("p", { class: "glass empty" }, d.providers.length ? "没有匹配的供应商。" : "Magpie 中暂无供应商。")
+    const modelName = (id) => id.slice(id.indexOf("/") + 1)
+    ui.models = optionsOf(d.providers.flatMap((p) => (p.modelIds || []).map(modelName)))
+    const grid = h("div", { class: "providers" }, d.providers.map((p) =>
+      h("article", { class: "glass provider" },
+        h("div", { class: "provider-heading" },
+          providerMark(p.id),
+          h("div", {}, h("b", {}, p.name), h("small", {}, p.id)),
+          h("span", { class: p.enabled ? "enabled" : "inactive" }, p.enabled ? [icon("M5 12l4 4L19 6"), `已启用 ${num(p.enabled)}`] : "未启用"),
+        ),
+        h("div", { class: "provider-meta" }, `订阅账号 ${num(p.accounts)} · API Key ${num(p.keys)} · 模型 ${num(p.models)}`),
+        h("dl", {}, [["调用", num(p.calls)], ["失败", num(p.errors)], ["网关费用", usd(p.cost)], ["网关未定价", num(p.unpriced)]].map(
+          ([label, value]) => h("div", {}, h("dt", {}, label), h("dd", {}, value)),
+        )),
+        providerTester(p),
+      )
+    ))
+    ui.menu = [menuAction("仅看有失败的供应商", () => applyFilters({ ...filters.providers, usage: "failed" }))]
+    ui.filter = (f) => {
+      let hits = 0
+      d.providers.forEach((p, i) => {
+        const card = grid.children[i]
+        const type = p.keys ? (p.accounts ? "mixed" : "key") : p.accounts ? "account" : "none"
+        const result = card.querySelector(".verdict-head")?.dataset.kind || "pending"
+        const match = contains([p.name, p.id].join(" "), f.q) && (!f.state || Boolean(p.enabled) === (f.state === "on")) &&
+          (!f.type || f.type === type) && (!f.model || p.modelIds?.some((id) => modelName(id) === f.model)) &&
+          (!f.usage || (f.usage === "failed" ? p.errors > 0 : (p.calls > 0) === (f.usage === "used"))) &&
+          (!f.verdict || result === f.verdict)
+        card.hidden = !match
+        if (match) hits++
+      })
+      count.textContent = num(hits)
+      empty.hidden = hits > 0
+    }
     return [
-      h("h3", {}, "供应商", h("small", {}, num(d.providers.length))),
-      h("p", { class: "hint" }, "从 magpie 获取模型后可测试指纹。每次测试会发送 3 个生成请求，约需 30–60 秒，并消耗少量模型额度。"),
-      d.providers.length ? h("div", { class: "providers" }, d.providers.map((p) =>
-        h("article", { class: "glass provider" },
-          h("div", { class: "provider-heading" },
-            providerMark(p.id),
-            h("div", {}, h("b", {}, p.name), h("small", {}, p.id)),
-            h("span", { class: p.enabled ? "enabled" : "inactive" }, p.enabled ? [icon("M5 12l4 4L19 6"), `已启用 ${num(p.enabled)}`] : "未启用"),
-          ),
-          h("div", { class: "provider-meta" }, `订阅账号 ${num(p.accounts)} · API Key ${num(p.keys)} · 模型 ${num(p.models)}`),
-          h("dl", {}, [["调用", num(p.calls)], ["失败", num(p.errors)], ["网关费用", usd(p.cost)], ["网关未定价", num(p.unpriced)]].map(
-            ([label, value]) => h("div", {}, h("dt", {}, label), h("dd", {}, value)),
-          )),
-          providerTester(p),
-        )
-      )) : h("p", { class: "glass empty" }, "magpie 中暂无供应商。"),
+      h("h3", {}, "供应商", count),
+      h("p", { class: "hint" }, "从 Magpie 获取模型后可测试指纹。每次测试会发送 3 个生成请求，约需 30–60 秒，并消耗少量模型额度。"),
+      grid, empty,
     ]
   },
 
@@ -854,7 +1159,7 @@ const PAGES = {
     return [
       table(["项目", "值"], [
         ["magpie 网关", d.gateway],
-        ["网关 Key", d.gatewayKey || "未设置（本机网关不需要）"],
+        ["网关 Key", d.gatewayKey ? sensitive(d.gatewayKey) : "未设置（本机网关不需要）"],
         ["面板端口", d.port],
         ["未定价模型", "默认放行：费用计 0，标「未定价」"],
       ]),
@@ -883,8 +1188,16 @@ const TABS = [
 ]
 
 async function render() {
-  for (const fx of document.querySelectorAll(".fx")) fx.remove()
   const mine = ++seq
+  const ui = {}
+  clearTimeout(refreshTimer)
+  onScreen.disconnect()
+  pendingVerdicts.clear()
+  closeFilters()
+  pageMenu.open = false
+  pageMenu.hidden = filterChips.hidden = filterAdd.disabled = true
+  filterAdd.hidden = tab === "settings"
+  auto.hidden = tab === "keys" || tab === "settings"
   for (const button of tabsEl.children) {
     const active = button.dataset.tab === tab
     button.setAttribute("aria-selected", String(active))
@@ -896,13 +1209,23 @@ async function render() {
   view.replaceChildren(...skeleton())
   reloadEl.classList.add("spin")
   try {
-    const nodes = await PAGES[tab](period)
+    const nodes = await PAGES[tab](period, ui)
     if (mine !== seq) return
     view.replaceChildren(...nodes)
+    ui.filter?.(filters[tab])
+    currentUI = ui
+    drawMenu()
   } catch (e) {
-    if (mine === seq) view.replaceChildren(h("p", { class: "glass error" }, `读取失败：${e.message}`))
+    if (mine !== seq) return
+    currentUI = {}
+    view.replaceChildren(h("p", { class: "glass error" }, `读取失败：${e.message}`))
   } finally {
-    if (mine === seq) reloadEl.classList.remove("spin")
+    if (mine === seq) {
+      reloadEl.classList.remove("spin")
+      filterAdd.disabled = !currentUI.filter && !keyPages.includes(tab)
+      drawChips()
+      scheduleRefresh()
+    }
   }
 }
 

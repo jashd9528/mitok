@@ -27,6 +27,8 @@ test("normalizeModelId：去掉多级供应商前缀与日期后缀", () => {
 test("verdictOf：按所填模型在排名中的位置与家族判定", () => {
   assert.equal(verdictOf("openrouter/anthropic/claude-haiku-5.5", analysis).kind, "match")
   assert.equal(verdictOf("claude-opus-5.5", analysis).kind, "likely")
+  assert.equal(verdictOf("host/claude-opus-5.5[1M]", analysis).claimedRank, 2)
+  assert.equal(verdictOf("host/gpt-6-astra-20261212", analysis).claimedRank, 3)
   assert.equal(verdictOf("claude-sonnet-5", analysis).kind, "family")
   assert.equal(verdictOf("qwen4-max", analysis).kind, "mismatch")
   assert.match(verdictOf("claude-next", analysis).text, /不在参考库.*同家族/)

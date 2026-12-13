@@ -31,7 +31,7 @@
   },
   "magpie": {
     "name": "mitok",
-    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij4KICA8cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJ4PSIxNSIgZmlsbD0iIzBiOTU4OSIvPgogIDxwYXRoIGZpbGw9IiNmNGZmZmQiIGQ9Ik0xMSA0OFYyMGE0IDQgMCAwIDEgNC00aDVsMTIgMTYgMTItMTZoNWE0IDQgMCAwIDEgNCA0djE3aC05di03TDM0LjUgNDNoLTVMMjAgMzB2MTh6Ii8+CiAgPHJlY3QgeD0iNDQiIHk9IjQwIiB3aWR0aD0iOSIgaGVpZ2h0PSI4IiByeD0iMS41IiBmaWxsPSIjOWFmZmUxIi8+Cjwvc3ZnPgo=",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiBmaWxsPSJub25lIiBzdHJva2U9IiM5YzljYTYiIHN0cm9rZS13aWR0aD0iMi4yIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiPgogIDxwYXRoIGQ9Ik00IDZ2MTMgTTggMTB2NiBNMTIgMTR2NSBNMTYgMTB2NiBNMjAgNnYxMyIvPgo8L3N2Zz4K",
     "summary": {
       "en": "Model fingerprint detection for every agent: see which model really serves an API. Detector and reference bank follow upstream Dubias (lmfpd) automatically.",
       "zh": "给每个 agent 的模型指纹检测：看清 API 背后真正是哪个模型。检测器与参考库自动跟进上游 Dubias（lmfpd）。"

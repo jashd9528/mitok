@@ -42,7 +42,9 @@ svg { flex: none; vertical-align: middle; }
 .divider { color: var(--muted); opacity: .65; font-weight: 400; }
 .tools { gap: 9px; min-height: 36px; }
 .seg { background: var(--solid); padding: 3px; border-radius: 10px; gap: 2px; }
-#tabs { margin: 0 var(--gutter); width: fit-content; max-width: calc(100% - 2 * var(--gutter)); overflow-x: auto; }
+#tabs { width: fit-content; max-width: 100%; overflow-x: auto; }
+#auto-refresh { font-size: 13px; padding: 5px 8px; color: var(--muted); }
+#auto-refresh.active { color: var(--accent); border-color: var(--accent); }
 .seg button { gap: 7px; flex: none; padding: 5px 13px; color: var(--muted); border: 0; border-radius: 7px; font-weight: 500; }
 .seg button:hover { color: var(--fg); }
 .seg button[aria-selected="true"], .seg button[aria-pressed="true"] { color: var(--accent); background: var(--selected); }
@@ -159,10 +161,33 @@ td:first-child { color: var(--fg); }
 .provider-tools .busy.icon-btn svg { animation: spin .85s linear infinite; }
 .provider-tools .busy.icon-btn::after { display: none; }
 
+/* 公共工具栏：宽屏与导航同行，窄屏让筛选和操作自然换行。 */
+.toolbar, .page-tools, #filter-chips, .filter-actions, .batch, .section-head { display: flex; align-items: center; gap: 8px; }
+.toolbar { position: relative; z-index: 3; flex-wrap: wrap; gap: 10px 14px; margin: 0 var(--gutter); }
+.page-tools { margin-left: auto; gap: 3px; }
+#filter-add { font-size: 13px; color: var(--body); border-style: dashed; padding: 5px 13px; }
+#filter-add[aria-expanded="true"], #privacy[aria-pressed="true"] { color: var(--accent); background: var(--selected); }
+#filter-panel, #filter-chips { flex-basis: 100%; min-width: 0; }
+#filter-panel { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); gap: 12px; padding: 14px 16px; }
+#filter-panel label { display: grid; min-width: 0; gap: 5px; font-size: 12px; color: var(--muted); }
+#filter-panel :is(input,select) { font-size: 13px; color: var(--fg); width: 100%; min-width: 0; height: 34px; }
+.filter-actions { align-self: end; justify-content: flex-end; }
+#filter-panel .error { grid-column: 1 / -1; margin: 0; }
+#filter-chips { flex-wrap: wrap; gap: 6px; }
+#filter-chips button { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; padding: 4px 10px; max-width: 100%; color: var(--accent); background: var(--selected); border-color: transparent; }
+#filter-chips button:last-child { background: transparent; color: var(--muted); }
+#filter-chips button:hover { border-color: currentColor; }
+#filter-chips span { overflow: hidden; text-overflow: ellipsis; }
+.section-head { flex-wrap: wrap; justify-content: space-between; margin-bottom: 12px; }
+.section-head h3 { margin: 0; }
+.batch { flex-wrap: wrap; background: var(--selected); padding: 8px 12px; border-radius: 10px; margin-bottom: 10px; }
+.batch > span { margin-right: auto; }
+.masked .sensitive { filter: blur(5px); user-select: none; }
+.masked .sensitive:focus-visible { outline-offset: 0; }
+.masked .sensitive::selection { background: transparent; color: transparent; }
+.menu .pop label { display: flex; align-items: center; gap: 8px; padding: 5px 10px; white-space: nowrap; }
+
 /* Key 管理、菜单和对话框 */
-.toolbar { z-index: 3; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; padding: 9px 12px; }
-.toolbar .grow { flex: 1; }
-.toolbar input[type="search"] { width: 16em; }
 .inline { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .inline input[type="number"] { width: 7em; }
 .inline select { max-width: 20em; }
@@ -177,7 +202,11 @@ td:first-child { color: var(--fg); }
 .menu summary { list-style: none; user-select: none; }
 .menu summary::-webkit-details-marker { display: none; }
 .menu .pop { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; display: grid; gap: 2px; min-width: 165px; padding: 6px; border-radius: 12px; background: var(--popup); box-shadow: 0 8px 28px rgb(0 0 0 / .14); }
-.menu .pop button { text-align: left; border: 0; border-radius: 7px; padding: 7px 11px; }
+.menu .pop { max-height: 60vh; overflow: auto; }
+.menu .pop button, .menu .pop .columns-title { text-align: left; border: 0; border-radius: 7px; padding: 7px 11px; }
+.menu .pop .columns-title { display: block; width: auto; height: auto; color: var(--fg); }
+.columns-title::after { content: " ▾"; }
+.menu details[open] .columns-title::after { content: " ▴"; }
 dialog.glass { position: fixed; width: min(440px, calc(100vw - 32px)); padding: 22px; color: var(--body); background: var(--popup); }
 dialog::backdrop { background: rgb(9 17 21 / .42); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
 dialog h3 { margin: 0 0 14px; }
@@ -187,29 +216,123 @@ dialog .reveal { display: grid; gap: 6px; margin-bottom: 10px; }
 dialog .reveal input { flex: 1; min-width: 0; font-family: ui-monospace, Consolas, monospace; }
 dialog .error:empty { display: none; }
 dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
+dialog textarea { width: 100%; resize: vertical; margin-bottom: 10px; background: var(--solid); color: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
 
-/* 指纹测试 */
-.tester { border-top: 1px solid var(--line); padding: 12px 0 2px; }
-.tester.ok .verdict-head { color: var(--ok); }
-.tester.off .verdict-head { color: var(--bad); }
-.verdict { display: grid; gap: 6px; white-space: normal; overflow-wrap: anywhere; }
-.verdict-head { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+/* 每种结果在自己的卡片内演出，结论、原因和名次始终保留。 */
+.tester { border-top: 1px solid var(--line); padding: 12px 0 2px; min-width: 0; }
+.verdict { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; overflow-wrap: anywhere; }
+.verdict-head {
+  --tone: var(--ok);
+  position: relative; isolation: isolate; display: grid; grid-template-columns: 40px minmax(0, 1fr) 30px;
+  gap: 10px; align-items: center; min-height: 68px; padding: 10px; border-radius: 12px;
+  color: var(--tone); border: 1px solid color-mix(in srgb, currentColor 27%, transparent);
+  background: linear-gradient(105deg, color-mix(in srgb, currentColor 13%, transparent), color-mix(in srgb, currentColor 3%, transparent));
+}
+.verdict-head[data-kind="likely"] { --tone: var(--warn); }
+.verdict-head[data-kind="family"] { --tone: light-dark(#ae5322, #ffad78); }
+.verdict-head[data-kind="mismatch"], .verdict-head[data-kind="inconclusive"] { --tone: var(--bad); }
+.verdict-head[data-kind="uncertain"] { --tone: light-dark(#7545ac, #c9adff); }
+.verdict-head[data-kind="unlisted"] { --tone: light-dark(#2166ab, #86c5ff); }
+.verdict-symbol { display: grid; place-items: center; position: relative; width: 40px; height: 40px; border-radius: 50%; background: color-mix(in srgb, currentColor 12%, transparent); }
+.verdict-symbol svg { width: 24px; height: 24px; }
+.verdict-symbol path { transform-box: fill-box; transform-origin: center; }
+.verdict-caption { display: grid; position: relative; min-width: 0; gap: 2px; }
+.verdict-caption strong { font-size: 14px; line-height: 1.4; color: inherit; }
+.verdict-caption small { color: var(--body); }
+.verdict-head .replay { width: 30px; height: 30px; color: inherit; border-radius: 50%; }
+.verdict-head .replay:hover { background: color-mix(in srgb, currentColor 13%, transparent); }
+.verdict .reason { color: var(--body); }
 .verdict .hint { margin: 2px 0 0; }
-.rank { display: grid; grid-template-columns: minmax(0, 1fr) 60px 48px; gap: 8px; align-items: center; font-size: 12px; }
+.rank { display: grid; grid-template-columns: minmax(0, 1fr) 60px 48px; gap: 8px; align-items: center; padding: 2px 5px; border-radius: 6px; font-size: 12px; }
 .rank span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rank > span:only-child { grid-column: 1 / -1; }
 .rank small { text-align: right; font-variant-numeric: tabular-nums; }
+.rank.requested { color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); }
+.rank.requested .meter i { background: var(--warn); }
+.rank.requested small { color: inherit; }
+
+/* 首位：勾线落笔，三束烟花依次升空、开花。 */
+.playing [data-kind="match"] .verdict-symbol path { stroke-dasharray: 30; animation: checkmark .75s var(--ease) both; }
+@keyframes checkmark { from { stroke-dashoffset: 30; } to { stroke-dashoffset: 0; } }
+.fx { position: absolute; pointer-events: none; inset: -48px -10px -22px; overflow: hidden; }
+.burst { position: absolute; left: var(--x); top: var(--y); color: hsl(var(--hue) 85% 60%); }
+.burst > * { position: absolute; opacity: 0; border-radius: 10px; }
+.burst s { width: 2px; height: 19px; background: linear-gradient(currentColor, transparent); animation: launch .42s ease-out var(--delay); }
+.burst b { inset: -6px; width: 12px; height: 12px; border: 1px solid currentColor; animation: ring .8s ease-out calc(var(--delay) + .4s); }
+.burst i { width: 4px; height: 4px; background: currentColor; box-shadow: 0 0 5px currentColor; animation: spark 1.24s ease-out calc(var(--delay) + .4s); }
+.burst i:nth-child(3n) { color: light-dark(#008775, #ecfffb); }
+@keyframes launch { from { opacity: 1; transform: translateY(86px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes ring { from { opacity: .75; } to { opacity: 0; transform: scale(6); } }
+@keyframes spark {
+  0% { opacity: 1; transform: scale(.5); }
+  58% { opacity: 1; transform: translate(var(--dx), var(--dy)); }
+  100% { opacity: 0; transform: translate(var(--dx), calc(var(--dy) + 22px)) scale(.2); }
+}
+
+/* 第二、三名：金色领奖台逐柱升起，扫光落在真实名次上。 */
+[data-kind="likely"] .verdict-symbol path { fill: currentColor; stroke-width: 1; transform-origin: center bottom; }
+.playing [data-kind="likely"] .verdict-symbol path { animation: podium 1.1s var(--ease) 2 both; }
+.playing [data-kind="likely"] .verdict-symbol path:nth-child(2) { animation-delay: .18s; }
+.playing [data-kind="likely"] .verdict-symbol path:nth-child(3) { animation-delay: .36s; }
+.playing .requested, .playing [data-kind="likely"] {
+  background-image: linear-gradient(105deg, transparent 30%, color-mix(in srgb, currentColor 24%, transparent) 50%, transparent 70%);
+  background-size: 250% 100%; background-position: -10% 0; animation: gold-sweep 1.3s ease-in-out 2;
+}
+.playing .requested { animation-delay: .4s; }
+@keyframes podium { 0% { transform: scaleY(.1); } 55% { transform: scaleY(1.22); } 80%, 100% { transform: scaleY(1); } }
+@keyframes gold-sweep { 0% { background-position: 105% 0; } 100% { background-position: -10% 0; } }
+
+/* 同家族：橙色分叉；跨家族：红色波形错位断裂。只粉碎模型名的装饰副本。 */
+.fracture { display: none; position: absolute; bottom: 0; width: 100%; white-space: nowrap; font-size: 12px; pointer-events: none; }
+.playing .fracture { display: block; clip-path: inset(-18px 0 -12px); animation: glitch .38s steps(3) 2, fade-claim .2s 1.35s forwards; }
+.playing .shard { display: inline-block; animation: shatter .82s ease-in .64s forwards; }
+.playing .fracture + .candidate { animation: reveal .48s var(--ease) 1.4s backwards; }
+.playing [data-kind="family"] .verdict-symbol path { animation: fork 1.2s var(--ease) 2; stroke-dasharray: 32; }
+.playing [data-kind="family"] .verdict-symbol path + path { animation-delay: .2s; }
+.playing [data-kind="mismatch"] .verdict-symbol { animation: rupture .95s ease-in-out 2; }
+.playing [data-kind="mismatch"] .verdict-caption strong { animation: glitch .32s steps(3) 2; }
+@keyframes fork { from { stroke-dashoffset: 32; transform: translateY(3px); } 70%, to { stroke-dashoffset: 0; } }
+@keyframes rupture { 20%, 60% { transform: translateX(-4px) skewX(-12deg); } 35%, 70% { transform: translateX(4px) skewX(12deg); box-shadow: 3px 0 0 currentColor; } }
+@keyframes glitch { 25% { transform: translateX(-2px); text-shadow: 2px 0 #e45d74, -2px 0 #41bec4; } 60% { transform: translateX(3px) skewX(5deg); } }
+@keyframes shatter { to { transform: translate(var(--dx),var(--dy)) rotate(var(--rot)); opacity: 0; } }
+@keyframes fade-claim { to { opacity: 0; } }
+@keyframes reveal { from { opacity: 0; transform: translateY(6px); } }
+
+/* 证据不足：问号在两圈扩散的波纹中轻摆。 */
+.playing [data-kind="uncertain"] .verdict-symbol svg { animation: question 1.3s ease-in-out 2; }
+.playing [data-kind="uncertain"] .verdict-symbol::before, .playing [data-kind="uncertain"] .verdict-symbol::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; border: 1px solid currentColor; animation: ripple 1.35s ease-out 2 both;
+}
+.playing [data-kind="uncertain"] .verdict-symbol::after { animation-delay: .42s; }
+@keyframes question { 20% { transform: rotate(-20deg) scale(1.16); } 55% { transform: rotate(17deg); } 80% { transform: rotate(-5deg); } }
+@keyframes ripple { from { transform: scale(.7); opacity: .9; } to { transform: scale(1.5); opacity: 0; } }
+
+/* 未收录：放大镜来回检索，扫描线扫过当前候选。 */
+.playing [data-kind="unlisted"] .verdict-symbol svg { animation: scan 1.35s ease-in-out 2; }
+.playing [data-kind="unlisted"] .verdict-caption::after {
+  content: ""; position: absolute; inset: 0 auto 0 0; width: 2px; opacity: 0; background: currentColor; box-shadow: 0 0 9px currentColor; animation: sweep 1.35s ease-in-out 2;
+}
+@keyframes scan { 25% { transform: translate(-6px,3px); } 65% { transform: translate(6px,-3px); } }
+@keyframes sweep { 0% { left: 0; } 15%, 80% { opacity: .8; } to { left: 100%; } }
+
+/* 未形成排名：信号收平，感叹号落下，错误原因保留。 */
+[data-kind="inconclusive"] .verdict-symbol path:first-child { opacity: 0; }
+.playing [data-kind="inconclusive"] .verdict-symbol path:first-child { animation: signal-loss 1.5s ease-in-out; }
+.playing [data-kind="inconclusive"] .verdict-symbol path:last-child { animation: drop-alert .65s var(--ease) 1.4s backwards; }
+@keyframes signal-loss { from, 35% { opacity: 1; } 60% { transform: scaleY(.08); opacity: 1; } 100% { transform: scale(.05); opacity: 0; } }
+@keyframes drop-alert { from { opacity: 0; transform: translateY(-8px); } 60% { transform: translateY(2px); } }
 
 @media (max-width: 920px) {
   .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .breakdown { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 600px) {
-  .bar { padding: 12px 0; gap: 6px; }
+  .bar { padding: 12px 0; gap: 6px; flex-wrap: wrap; }
+  #auto-refresh { padding-inline: 4px; font-size: 12px; }
   .brand { gap: 7px; font-size: 15px; }
   .brand img { width: 25px; height: 25px; }
   .brand .divider, .brand #section { display: none; }
-  .tools { margin-left: auto; gap: 4px; }
+  .tools { margin-left: auto; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
   #period button { padding: 4px 7px; font-size: 12px; }
   .seg button { padding: 5px 10px; font-size: 13px; }
   main { padding-top: 14px; }
@@ -220,39 +343,13 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
   .bars .row { grid-template-columns: 96px 1fr auto; gap: 8px; font-size: 13px; }
   .bars .row b { max-width: 8em; overflow-wrap: anywhere; }
   .leader { gap: 7px; }
-  .toolbar input[type="search"] { order: 1; width: 100%; }
-  .toolbar { gap: 4px; padding: 8px; }
-  .toolbar > button:not(.icon-btn) { padding-inline: 10px; }
-  .menu .pop { right: -45px; }
+  #tabs { width: 100%; }
+  .toolbar { gap: 8px; }
+  #filter-panel { padding: 12px; gap: 9px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .filter-actions, #filter-panel label:only-of-type { grid-column: 1 / -1; }
+  .section-head .primary { font-size: 13px; padding-inline: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; }
-}
-
-.glitch { animation: glitch .45s steps(2) 2; }
-@keyframes glitch {
-  20% { transform: translate(-3px, 1px) skewX(-4deg); filter: drop-shadow(3px 0 0 rgb(255 0 80 / .75)) drop-shadow(-3px 0 0 rgb(0 220 255 / .75)); }
-  40% { transform: translate(3px, -1px); clip-path: inset(10% 0 40% 0); }
-  60% { transform: translate(-2px, 0) skewX(3deg); clip-path: inset(50% 0 5% 0); }
-  80% { transform: translate(2px, 1px); filter: drop-shadow(-2px 0 0 rgb(255 0 80 / .75)); }
-}
-.claimed { position: relative; color: var(--muted); }
-.claimed::after { content: ""; position: absolute; left: 0; right: 0; top: 52%; height: 2px; border-radius: 2px; background: var(--bad); transform: scaleX(0); transform-origin: left; animation: strike .35s var(--ease) .9s forwards; }
-@keyframes strike { to { transform: scaleX(1); } }
-.shard { display: inline-block; animation: shatter .9s cubic-bezier(.5, 0, .9, .4) 1.25s forwards; }
-@keyframes shatter { to { transform: translate(var(--dx), var(--dy)) rotate(var(--rot)); opacity: .18; filter: blur(1px); } }
-.actual { color: var(--bad); animation: surface .5s var(--ease) 1.9s backwards; }
-@keyframes surface { from { opacity: 0; transform: translateY(12px) scale(.9); filter: blur(4px); } }
-.huh { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; font-weight: 700; color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); animation: wobble .9s var(--ease) 2; }
-@keyframes wobble { 20% { rotate: -16deg; } 45% { rotate: 12deg; } 70% { rotate: -6deg; } 100% { rotate: 0deg; } }
-
-.fx { position: fixed; inset: 0; z-index: 50; pointer-events: none; overflow: hidden; }
-.fx s { position: absolute; left: var(--x); top: var(--y0); width: 3px; height: 18px; margin-left: -1.5px; border-radius: 2px; background: linear-gradient(var(--c), transparent); opacity: 0; animation: launch var(--up) cubic-bezier(.3, .6, .4, 1) var(--d0) forwards; }
-@keyframes launch { 0% { opacity: 1; transform: translateY(0); } 100% { opacity: 0; transform: translateY(var(--rise)); } }
-.fx b { position: absolute; left: var(--x); top: var(--y); width: 10px; height: 10px; margin: -5px; border-radius: 50%; border: 2px solid var(--c); opacity: 0; animation: ring .7s var(--ease) var(--d) forwards; }
-@keyframes ring { 0% { opacity: .9; transform: scale(.2); } 100% { opacity: 0; transform: scale(9); } }
-.fx i { position: absolute; left: var(--x); top: var(--y); width: 6px; height: 6px; margin: -3px; border-radius: 50%; background: var(--c); box-shadow: 0 0 8px var(--c), 0 0 16px var(--c); opacity: 0; animation: spark 1.1s cubic-bezier(.15, .7, .3, 1) var(--d) forwards; }
-@keyframes spark { 0% { opacity: 1; transform: translate(0, 0) scale(1); } 70% { opacity: 1; } 100% { opacity: 0; transform: translate(var(--dx), calc(var(--dy) + 40px)) scale(.3); } }
-@media (prefers-reduced-motion: reduce) {
-  .claimed::after { transform: none; }
+  /* 默认静止。仅当用户主动点「播放动画」时，允许当前结果演出一次。 */
+  *:not(.playing *), *:not(.playing *)::before, *:not(.playing *)::after { animation: none !important; transition: none !important; }
 }

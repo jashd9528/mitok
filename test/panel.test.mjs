@@ -14,7 +14,7 @@ const ROWS = [
   { t: "2026-12-11T01:01:00Z", agentName: "Codex", providerName: "P1", providerAccount: "bob@example.com", model: "p1/m1", response_id: "resp-2", effort: "max", in: 0, out: 0, cache_read: 0, cache_write: 0, ms: 20, status: 429, err_type: "usage_limit_reached", err: "bob@example.com is out of quota", cost: 0, priced: false },
   { t: "2026-12-11T01:02:00Z", agentName: "Claude Code", providerName: "P2", providerAccount: "", model: "p2/m2", in: 1, out: 1, cache_read: 0, cache_write: 0, ms: 50, status: 200, cost: 0, priced: false },
 ]
-// /usage/requests 的汇总只剩 API Key 页在用；分析和供应商页走 /usage
+// /usage/requests 既提供 Key 目录，也提供 callerKey 筛选后的模型汇总。
 const SUMMARY = { by: { callerKey: [{ id: "k1", name: "ci", calls: 3, errors: 1, input: 11, output: 6, cost: 0.1, unpriced: 2 }] } }
 // /usage 的模型按「供应商/模型/账号」拆开，同一模型会有多条
 const zero = { reasoning: 0, cache_read: 0, cache_write: 0 }
@@ -59,15 +59,38 @@ const gw = http.createServer((req, res) => {
   if (url.pathname === "/v1/magpie/usage") return json(USAGE)
   if (url.pathname === "/v1/magpie/usage/requests") {
     const offset = Number(url.searchParams.get("offset") ?? 0)
-    return json({ ...SUMMARY, total: ROWS.length, offset, rows: ROWS.slice(offset, offset + Number(url.searchParams.get("limit"))) })
+    const limit = Number(url.searchParams.get("limit"))
+    const caller = url.searchParams.get("callerKey")
+    if (caller === "ab0001" || caller === "none") {
+      const row = caller === "none" ? ROWS[2] : ROWS[1]
+      const model = { id: row.model, calls: 1, errors: Number(row.status >= 400), input: row.in, output: row.out, ...zero, cost: row.cost, unpriced: 1 }
+      return json({ ...model, by: { model: [model], callerKey: SUMMARY.by.callerKey }, total: 1, offset, rows: offset ? [] : [row] })
+    }
+    if (url.searchParams.get("period") === "30d") {
+      const rows = [...Array(2005).fill(ROWS[0]), ROWS[1], ROWS[2]]
+      return json({ ...SUMMARY, total: rows.length, offset, rows: rows.slice(offset, offset + limit) })
+    }
+    return json({ ...SUMMARY, total: ROWS.length, offset, rows: ROWS.slice(offset, offset + limit) })
   }
   if (url.pathname === "/v1/magpie/quotas") {
-    return json({ data: [{ provider: "claude", name: "Claude", kind: "subscription", plan: "max", user: "carol@example.com", windows: [{ name: "5h", display: "剩 40%" }] }] })
+    return json({ data: [
+      { provider: "claude", name: "Claude", kind: "subscription", plan: "max", user: "carol@example.com", windows: [{ name: "5h", display: "剩 40%" }] },
+      { provider: "p1", name: "P1", kind: "subscription", user: "owner@example.com" },
+      { provider: "p3", name: "P3", kind: "subscription", user: "owner@example.com" },
+    ] })
   }
   if (url.pathname === "/v1/magpie/accounts") {
-    return json({ data: [{ provider: "p1", providerName: "P1", kind: "account", on: true }, { provider: "p3", providerName: "P3", kind: "key", on: false }] })
+    return json({ data: [
+      { provider: "p1", providerName: "P1", kind: "account", label: "owner@example.com", on: true },
+      { provider: "p3", providerName: "P3", kind: "key", label: "owner@example.com", on: false },
+    ] })
   }
-  if (url.pathname === "/v1/models") return json({ data: [{ id: "p1/m1" }, { id: "p3/m3" }] })
+  if (url.pathname === "/v1/models") return json({ data: [
+    { id: "p1/m1" }, { id: "p3/m3" }, { id: "p4/m3" },
+    { id: "auto/fast", magpie_label: "routing group" },
+    { id: "group/g1", magpie_label: "routing group" },
+    { id: "p1/alias", magpie_label: "routing group" },
+  ] })
   res.writeHead(404).end("{}")
 })
 await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve))
@@ -175,6 +198,37 @@ test("请求事件：只给页面字段，邮箱打码，网关 Key 转发给 ma
   assert.equal((await call("/api/requests?limit=999")).status, 400)
 })
 
+test("公共筛选：调用方 Key 限定整段分析、请求与错误，而不是供应商 Key", async () => {
+  const d = (await call("/api/overview?callerKey=ab0001")).json
+  assert.deepEqual(d.totals, { calls: 1, errors: 1 })
+  assert.deepEqual(d.models.map((m) => m.id), ["p1/m1"])
+  assert.equal(d.unpricedCalls, 1)
+  assert.deepEqual((await call("/api/requests?callerKey=ab0001")).json.rows.map((r) => r.status), [429])
+  assert.deepEqual((await call("/api/errors?callerKey=none")).json.rows, [])
+  assert.equal((await call("/api/overview?callerKey=none")).json.totals.errors, 0)
+  assert.equal((await call("/api/requests?callerKey=a%26limit%3D5")).status, 400)
+})
+
+test("事件筛选：跨扫描窗口、组合条件和分页游标，未命中时仍可继续", async () => {
+  for (const path of ["requests", "errors"]) {
+    const url = "/api/" + path + "?period=30d&provider=P1&agent=codex&status=429&errorType=usage_limit&model=m1&account=b***"
+    const first = (await call(url)).json
+    assert.deepEqual([first.scanned, first.total, first.rows.length], [2000, 2007, 0])
+    const next = (await call(url + "&offset=" + first.scanned)).json
+    assert.equal(next.scanned, 2007)
+    assert.deepEqual(next.rows.map((r) => r.status), [429])
+  }
+  const swapped = (await call("/api/requests?model=group&actualModel=m1&effort=high&result=ok&change=model")).json
+  assert.deepEqual(swapped.rows.map((r) => r.model), ["group/g1"])
+  assert.equal((await call("/api/requests?result=failed&status=200")).json.rows.length, 0)
+  assert.equal((await call("/api/requests?result=typo")).status, 400)
+  assert.equal((await call("/api/requests?limit=0&agent=codex")).status, 400)
+  assert.equal((await call("/api/requests?status=abc")).status, 400)
+  const one = (await call("/api/requests?provider=P1&limit=1")).json
+  assert.deepEqual([one.rows.length, one.scanned], [1, 1])
+  assert.equal((await call("/api/requests?provider=P1&limit=1&offset=1")).json.rows[0].status, 429)
+})
+
 test("错误事件：翻页筛出失败请求，报错里的邮箱打码", async () => {
   const r = await call("/api/errors?period=today")
   assert.equal(r.status, 200)
@@ -192,14 +246,21 @@ test("API Key、认证文件和 AI 供应商", async () => {
   const accounts = await call("/api/accounts")
   assert.equal(accounts.json.accounts[0].user, "c***@example.com")
   assert.equal(accounts.json.accounts[0].windows[0].display, "剩 40%")
+  // 同名的供应商 Key 不是订阅账号，缺失或类型不匹配时不猜启用状态。
+  assert.deepEqual(accounts.json.accounts.map((a) => a.enabled), [null, true, null])
+  assert.ok(!accounts.text.includes("owner@"))
 
   const { providers } = (await call("/api/providers")).json
+  // 路由组不是供应商；保留已停用的 p3 和只有模型、没有账号的 p4。
+  assert.deepEqual(providers.map((p) => p.id).sort(), ["p1", "p3", "p4"])
   const p1 = providers.find((p) => p.id === "p1")
   const p3 = providers.find((p) => p.id === "p3")
   assert.deepEqual([p1.accounts, p1.enabled, p1.models, p1.calls], [1, 1, 1, 2])
   assert.deepEqual([p3.keys, p3.enabled, p3.models, p3.calls], [1, 0, 1, 0])
+  assert.deepEqual(p1.modelIds, ["p1/m1"])
   // 「获取模型」：只给这个供应商的模型，带完整 id；不给 provider 报 400
   assert.deepEqual((await call("/api/provider-models?provider=p1")).json.models.map((m) => m.id), ["p1/m1"])
+  assert.deepEqual((await call("/api/provider-models?provider=group")).json.models, [])
   assert.equal((await call("/api/provider-models")).status, 400)
 
   // 指纹测试：模型 id 校验；没给检测器时如实报 409，不假装测过

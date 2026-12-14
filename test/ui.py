@@ -49,6 +49,7 @@ panel_token = "fixture-initial"
 documents = []
 rejected = []
 forced_401 = None
+panel_offline = False
 
 
 def handle(route):
@@ -80,10 +81,14 @@ def handle(route):
             "Access-Control-Allow-Methods": "GET, PUT, POST, DELETE"}
     if req.method == "OPTIONS":
         return route.fulfill(status=204, headers=cors)
+    if panel_offline:
+        return route.abort("connectionrefused")
     if forced_401 or req.headers.get("authorization") != "Bearer " + panel_token:
         rejected.append((req.method, path))
         error = forced_401 or {"code": "PANEL_SESSION_EXPIRED", "error": "面板会话已过期"}
         return route.fulfill(status=401, json=error, headers=cors)
+    if path == "/api/session":
+        return route.fulfill(json={"ok": True}, headers=cors)
     if path == "/api/detect":
         kind = next(verdicts)
         detections.append(kind)
@@ -788,5 +793,59 @@ with sync_playwright() as pw:
         expect(page.locator("#page-menu .danger")).to_have_count(0)
         assert not errors, errors
         print("PASS tools: account state, provider filters, narrow layout, settings, auto-refresh pause, empty keys")
+
+        # API Key 页没有自动刷新：更新时不必再点任何按钮，也不能打断输入。
+        data["/api/keys"] = dict(keys=[key], other=[], canNote=True)
+        page.goto("http://mitok.localhost/host")
+        frame.locator("[data-tab=keys]").click()
+        expect(frame.locator(".keys")).to_be_visible()
+        before, writes, reads = len(documents), len(actions), len(queries)
+        with page.expect_response("**/api/session"):
+            page.clock.fast_forward(16000)
+        assert len(queries) == reads and len(documents) == before
+        frame.get_by_text("+ 新建 Key", exact=True).click()
+        draft.get_by_label("名称").fill("keep-this-draft")
+        panel_token = "fixture-idle-update"
+        page.clock.fast_forward(16000)
+        expect(draft.get_by_label("名称")).to_have_value("keep-this-draft")
+        assert len(documents) == before
+        draft.get_by_text("关闭", exact=True).click()
+        with page.expect_response("**/api/keys?period=today"):
+            page.clock.fast_forward(16000)
+        expect(frame.locator(".keys")).to_be_visible()
+        assert len(documents) == before + 1 and rejected[-1] == ("GET", "/api/session")
+        assert len(actions) == writes
+        print("PASS idle session: no business polling, draft preserved, keys reconnect without a click")
+
+        # 交接空窗期没有 401 响应。先等本机服务回来，再恢复当前只读视图。
+        panel_offline = True
+        frame.locator('[data-period="7d"]').click()
+        expect(frame.locator("#view [role=status]")).to_contain_text("正在重新连接")
+        panel_token = "fixture-port-handoff"
+        panel_offline = False
+        with page.expect_response("**/api/keys?period=7d"):
+            page.clock.fast_forward(2000)
+        expect(frame.locator(".keys")).to_be_visible()
+        assert len(documents) == before + 2 and len(actions) == writes
+        assert not errors, errors
+        print("PASS handoff gap: offline -> service returns -> keys restored at 7d; no writes")
+
+        panel_offline = True
+        frame.locator('[data-period="30d"]').click()
+        expect(frame.locator("#view [role=status]")).to_contain_text("正在重新连接")
+        panel_offline = False
+        with page.expect_response("**/api/keys?period=30d"):
+            page.clock.fast_forward(2000)
+        expect(frame.locator(".keys")).to_be_visible()
+        assert len(documents) == before + 2
+        frame.locator("[data-tab=settings]").click()
+        price = frame.locator(".prices").get_by_label("输入", exact=True).first
+        price.fill("0.75")
+        panel_token = "fixture-edited-settings"
+        page.clock.fast_forward(16000)
+        expect(price).to_have_value("0.75")
+        assert len(documents) == before + 2 and len(actions) == writes
+        assert not errors, errors
+        print("PASS same-session recovery: retry read without reload; unsaved price retained")
     finally:
         browser.close()

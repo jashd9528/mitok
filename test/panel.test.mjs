@@ -160,6 +160,20 @@ test("接口：要口令、本机 Host、可信来源；沙盒 iframe 的 null �
   assert.match(r.headers.vary, /Origin/)
 })
 
+test("会话检查：只验证面板口令，不读取网关或返回口令", async () => {
+  const before = seen.length
+  const ok = await call("/api/session", { headers: { origin: "null" } })
+  assert.equal(ok.status, 200)
+  assert.deepEqual(ok.json, { ok: true })
+  assert.equal(ok.headers["cache-control"], "no-store")
+  assert.equal(ok.headers["access-control-allow-origin"], "null")
+  const stale = await call("/api/session", { headers: { authorization: "Bearer stale", origin: "null" } })
+  assert.equal(stale.status, 401)
+  assert.equal(stale.json.code, "PANEL_SESSION_EXPIRED")
+  assert.ok(!stale.text.includes(panel.token))
+  assert.equal(seen.length, before)
+})
+
 test("面板页：注入口令，但不给 CORS 头，CSP 写明本机地址", async () => {
   const r = await call("/", { headers: { authorization: undefined, origin: "null" } })
   assert.equal(r.status, 200)

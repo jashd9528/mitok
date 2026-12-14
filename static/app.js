@@ -30,9 +30,15 @@ function h(tag, props = {}, ...children) {
 const serviceUrl = (url) => url.startsWith("/") ? "." + url : url
 
 class PanelSessionExpired extends Error {}
+class PanelOffline extends Error {}
 
 async function api(url, init = {}) {
-  const res = await fetch(serviceUrl(url), { ...init, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" } })
+  const res = await fetch(serviceUrl(url), {
+    ...init, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+  }).catch((cause) => {
+    if (init.method || !(cause instanceof TypeError)) throw cause
+    throw new PanelOffline("暂时连不上面板服务。", { cause })
+  })
   const body = await res.json()
   if (res.status === 401 && body.code === "PANEL_SESSION_EXPIRED") {
     throw new PanelSessionExpired("面板会话已过期。请先保留输入内容，点击右上角刷新重新连接后再试。")
@@ -709,12 +715,15 @@ privacy.addEventListener("click", () => {
 })
 
 // 定时刷新只读视图，不打断编辑、正在进行的检测或已展开的分页。
+const refreshBlocked = () => pageMenu.open || !filterPanel.hidden || currentUI.edited ||
+  document.querySelector("dialog[open], .busy, .armed, .keys input:checked, .tester:not([hidden]), .provider-tools select:not([hidden]), .more[data-loaded]")
+
 function scheduleRefresh() {
   clearTimeout(refreshTimer)
-  if (reconnecting()) return
+  if (reconnecting() || currentUI.offline) return
   if (auto.hidden || !Number(auto.value) || document.hidden || reloadEl.classList.contains("spin")) return
   refreshTimer = setTimeout(() => {
-    if (pageMenu.open || !filterPanel.hidden || view.querySelector(".busy, .tester:not([hidden]), .provider-tools select:not([hidden]), .more[data-loaded]")) {
+    if (refreshBlocked()) {
       scheduleRefresh()
     } else render()
   }, Number(auto.value) * 1000)
@@ -1141,7 +1150,7 @@ const PAGES = {
     ]
   },
 
-  async settings() {
+  async settings(_period, ui) {
     const [d, models] = await Promise.all([
       api("/api/settings"),
       // magpie 没开时读不到模型列表，价格表照样能改，模型名手填
@@ -1158,7 +1167,11 @@ const PAGES = {
         if (price[f] !== undefined) el.value = price[f]
         return el
       })
-      const row = h("tr", {}, h("td", {}, name), nums.map((el) => h("td", {}, el)), h("td", {}, h("button", { onclick: () => row.remove() }, "移除")))
+      const remove = h("button", { onclick: () => {
+        ui.edited = true
+        row.remove()
+      } }, "移除")
+      const row = h("tr", {}, h("td", {}, name), nums.map((el) => h("td", {}, el)), h("td", {}, remove))
       body.append(row)
       return name
     }
@@ -1183,6 +1196,7 @@ const PAGES = {
       try {
         const r = await api("/api/settings", { method: "PUT", body: JSON.stringify({ prices: collect() }) })
         fill(r.prices)
+        ui.edited = false
         status.textContent = "已保存"
       } catch (e) {
         status.textContent = `保存失败：${e.message}`
@@ -1227,7 +1241,32 @@ function reconnect() {
   location.reload()
 }
 
-async function render({ keepFilters = false } = {}) {
+// API Key 等页面即使关闭了数据刷新，也要能发现服务交接。只在空闲时换页取新口令。
+view.addEventListener("input", (event) => {
+  if (tab === "settings" || (tab === "keys" && event.target.type !== "checkbox")) currentUI.edited = true
+})
+let checkingSession = false
+async function checkSession() {
+  const mine = seq
+  const idle = () => mine === seq && !document.hidden && !reloadEl.classList.contains("spin") &&
+    !refreshBlocked() && (!reconnecting() || currentUI.offline)
+  if (checkingSession || !idle()) return
+  checkingSession = true
+  try {
+    await api("/api/session", { signal: AbortSignal.timeout(3000) })
+  } catch (e) {
+    // 服务未接手或其他错误时保留原页面；只有专用 401 才允许自动重载一次。
+    if (e instanceof PanelSessionExpired && !reconnecting() && idle()) reconnect()
+    return
+  } finally {
+    checkingSession = false
+  }
+  if (currentUI.offline && idle()) render({ recovering: true })
+}
+setInterval(checkSession, 15000)
+document.addEventListener("visibilitychange", checkSession)
+
+async function render({ keepFilters = false, recovering = false } = {}) {
   const mine = ++seq
   const ui = {}
   clearTimeout(refreshTimer)
@@ -1260,6 +1299,14 @@ async function render({ keepFilters = false } = {}) {
   } catch (e) {
     if (mine !== seq) return
     currentUI = {}
+    if (e instanceof PanelOffline) {
+      currentUI.offline = true
+      view.replaceChildren(h("p", { class: "glass", role: "status" }, "面板服务暂时断开，正在重新连接… ",
+        h("button", { class: "mini", onclick: () => render() }, "立即重试")))
+      // 服务每秒尝试接手一次；首次断开后尽快探测，之后沿用常规检查间隔。
+      if (!recovering) setTimeout(() => { if (mine === seq) checkSession() }, 1500)
+      return
+    }
     // 只有页面读取失败时自动重载一次，写操作和模型检测不重放。
     if (e instanceof PanelSessionExpired) {
       if (reconnecting()) {

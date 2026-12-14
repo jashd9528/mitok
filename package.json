@@ -1,6 +1,6 @@
 {
   "name": "mitok",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "magpie tool plugin: verify which LLM actually serves an endpoint via model fingerprint detection, kept in sync with upstream Dubias (lmfpd)",
   "type": "module",
   "main": "./index.mjs",

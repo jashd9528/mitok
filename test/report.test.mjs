@@ -52,6 +52,16 @@ test("模型身份：免费渠道、DeepSeek 仓库名和版本分隔符不改�
   assert.match(text, /2\. deepseek-v4\.1-flash-1017 .*← 所填模型/)
 })
 
+test("模型身份：sn- 渠道的 DeepSeek 和 GLM 按真实型号、快照匹配", () => {
+  const flash = ranked([["deepseek-v4.1-flash-1017", "deepseek"], ["deepseek-v4.1-flash", "deepseek"]])
+  assert.equal(verdictOf("lab/sn-deepseek-v4-1-flash-1017", flash).kind, "match")
+  assert.equal(verdictOf("sn-deepseek-v4-1-flash", flash).claimedRank, 2)
+  assert.equal(verdictOf("sn-deepseek-v4-1-flash-0731", flash).kind, "unlisted")
+  assert.ok(sameModel("sn-glm-5-3-flash", "GLM-5.3-Flash"))
+  assert.ok(!sameModel("sn-glm-5-3-flash", "glm-5.3-flashx"))
+  assert.ok(!sameModel("sn-custom-5-3", "custom-5-3"))
+})
+
 test("模型身份：指纹排名和报告区分同一型号的不同日期", () => {
   const opus = "claude-opus-5-5"
   const snapshots = ranked([[opus + "-20261001", "claude"], [opus + "-20261002", "claude"]])

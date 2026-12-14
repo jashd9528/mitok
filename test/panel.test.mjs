@@ -363,6 +363,34 @@ test("供应商图标：本地 SVG 和 PNG 可加载，目录中其他文件不�
   assert.equal((await call("/provider-icons/LICENSE")).status, 404)
 })
 
+test("供应商图标：按 ID、显示名和网关品牌匹配，保留复合品牌，不猜测相似名称", async (t) => {
+  const cases = [
+    [{ id: "trae-cn" }, "trae.svg"],
+    [{ id: "workbuddy-ai" }, "workbuddy-color.svg"],
+    [{ id: "github.copilot-cn" }, "githubcopilot.svg"],
+    [{ id: "azure-openai-2" }, "azure-color.svg"],
+    [{ id: "qwen-token-plan" }, "qwen-color.svg"],
+    [{ id: "renamed", name: "Kimi Code (China)" }, "kimi.svg"],
+    [{ id: "custom", name: "Z.AI" }, "zai.svg"],
+    [{ id: "from-usage", icon: "deepseek-color" }, "deepseek-color.svg"],
+    [{ id: "openai-compatible", name: "My OpenAI Relay" }, null],
+    [{ id: "notgithub" }, null],
+    [{ id: "github-unrelated" }, null],
+    [{ id: "url", icon: "https://example.com/trae.svg" }, null],
+  ]
+  for (const file of fs.readdirSync(new URL("../lib/provider-icons/", import.meta.url))) {
+    if (!/\.(svg|png)$/.test(file)) continue
+    const id = file.replace(/(-color)?\.(svg|png)$/, "").toUpperCase() + "_Global-2"
+    cases.push([{ id }, file])
+  }
+  const count = USAGE.providers.length
+  USAGE.providers.push(...cases.map(([p]) => p))
+  t.after(() => { USAGE.providers.length = count })
+  const { providers } = (await call("/api/providers")).json
+  const icons = Object.fromEntries(providers.map((p) => [p.id, p.iconUrl]))
+  for (const [{ id }, file] of cases) assert.equal(icons[id], file && "/provider-icons/" + file, id)
+})
+
 test("供应商图标：按宿主配置显示自定义图片，文件缺失、越界、内容不符时回退", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-icons-"))
   const target = await startPanel({ port: 0, gateway: `http://127.0.0.1:${gwPort}`, dir: home, magpie: FAKE_CLI })
@@ -407,8 +435,16 @@ test("供应商图标：个人选择优先，插件缓存、品牌库与站点�
   fs.mkdirSync(path.join(home, "icons"))
   fs.writeFileSync(path.join(home, "icons", file), png)
   const source = "https://cdn.example.com/plugin-logo.png"
-  fs.writeFileSync(path.join(home, "plugin-providers.json"), JSON.stringify([{ id: "p1", icon: source }, { id: "p3", icon: source }]))
+  fs.writeFileSync(path.join(home, "plugin-providers.json"), JSON.stringify([
+    { id: "p1", icon: source }, { id: "p3", icon: source }, { id: "sub", name: "MiniMax CN" },
+  ]))
   fs.writeFileSync(path.join(home, "plugin-icons.json"), JSON.stringify({ [hash(source, 32)]: "file:" + file }))
+  const count = USAGE.providers.length
+  USAGE.providers.push(
+    { id: "p1-plugin-2" }, { id: "p1-plugin-3" }, { id: "sub" }, { id: "custom-id" },
+    { id: "unsafe", icon: "file:" + file }, { id: "p3-2" },
+  )
+  t.after(() => { USAGE.providers.length = count })
   const config = path.join(home, "providers.json")
   const get = t.mock.method(https, "get", (options, receive) => {
     const res = Object.assign(Readable.from([png]), { statusCode: 200, headers: {} })
@@ -416,13 +452,21 @@ test("供应商图标：个人选择优先，插件缓存、品牌库与站点�
     return res
   })
   fs.writeFileSync(config, JSON.stringify({ providers: [
-    { id: "p1" }, { id: "p3", icon: "bedrock-color" },
+    { id: "p1" }, { id: "p3", icon: "bedrock-color" }, { id: "custom-id", name: "Open Router" },
+    { id: "p1-plugin-3", icon: "generic" },
     { id: "newapi", icon: "generic", chat: "https://example.com/private-path?secret=not-for-client" },
   ] }))
   const reply = await call("/api/providers", { target })
   const byId = Object.fromEntries(reply.json.providers.map((p) => [p.id, p]))
   assert.equal(byId.p1.iconUrl, `data:image/png;base64,${png.toString("base64")}`)
   assert.equal(byId.p3.iconUrl, "/provider-icons/bedrock-color.svg")
+  assert.equal(byId["p1-plugin-2"].iconUrl, byId.p1.iconUrl)
+  assert.equal(byId["p1-plugin-3"].iconUrl, null)
+  assert.equal(byId["p3-2"].iconUrl, byId.p1.iconUrl)
+  assert.equal(byId.sub.iconUrl, "/provider-icons/minimax-color.svg")
+  assert.equal(byId["custom-id"].iconUrl, "/provider-icons/openrouter.svg")
+  assert.equal(byId.unsafe.iconUrl, null)
+  assert.ok(!reply.text.includes("file:" + file))
   assert.equal(byId.newapi.hasFavicon, true)
   assert.doesNotMatch(reply.text, /example\.com|private-path|not-for-client/)
   assert.equal((await call("/api/provider-icon?provider=p1", { target })).status, 404)

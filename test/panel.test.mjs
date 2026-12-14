@@ -230,6 +230,55 @@ test("事件筛选：跨扫描窗口、组合条件和分页游标，未命中�
   assert.equal((await call("/api/requests?provider=P1&limit=1&offset=1")).json.rows[0].status, 429)
 })
 
+test("模型身份：路由和渠道标签不算换模，实际型号与思考强度独立判断", async () => {
+  const offset = ROWS.length
+  const events = async (page, query) => (await call(`/api/${page}?offset=${offset}&${query}`)).json.rows
+  remember("tagged", "")
+  remember("effort-only", "high")
+  ROWS.push(
+    { req: "gemai/[测试]gemini-4-neon", provider: "gemai", served: "[enterprise]gemini-4-neon", status: 200, response_id: "tagged" },
+    { req: "group/gpt-6.3-astra", model: "gpt-6.3-astra", status: 200, response_id: "effort-only", effort: "max" },
+    { req: "auto/gpt-6-astra", served: "gpt-6-astra", status: 404 },
+    { req: "auto/gpt-6-astra", served: "gpt-6.1-sol", status: 200 },
+    { req: "auto/gpt-6-astra", served: "gpt-6.1-sol", status: 499 },
+  )
+  try {
+    const changed = await events("requests", "change=model")
+    assert.deepEqual(changed.map((r) => [r.status, r.actualModel]), [[200, "gpt-6.1-sol"], [499, "gpt-6.1-sol"]])
+    assert.deepEqual((await events("errors", "change=model")).map((r) => r.status), [499])
+    const same = await events("requests", "change=same&actualModel=enterprise")
+    assert.deepEqual(same.map((r) => [r.model, r.actualModel]), [["[测试]gemini-4-neon", ""]])
+    const effort = await events("requests", "change=effort")
+    assert.deepEqual(effort.map((r) => [r.model, r.actualModel, r.actualEffort]), [["group/gpt-6.3-astra", "", "max"]])
+  } finally {
+    ROWS.length = offset
+  }
+})
+
+test("模型身份：同型号忽略 thinking，只有明确的日期不同才算换模", async () => {
+  const offset = ROWS.length
+  const opus = "claude-opus-5-5"
+  const first = opus + "-20261001"
+  const next = opus + "-2026-10-02-thinking"
+  ROWS.push(
+    { req: opus, served: opus + "-thinking", status: 200 },
+    { req: opus + "-thinking", served: first, status: 200 },
+    { req: first, served: opus, status: 200 },
+    { req: first, served: opus + "-thinking-2026-10-01", status: 404 },
+    { req: first, served: next, status: 429 },
+  )
+  try {
+    const all = (await call(`/api/requests?offset=${offset}`)).json.rows
+    assert.deepEqual(all.map((r) => r.actualModel), ["", "", "", "", next])
+    for (const page of ["requests", "errors"]) {
+      const changed = (await call(`/api/${page}?offset=${offset}&change=model`)).json.rows
+      assert.deepEqual(changed.map((r) => r.actualModel), [next])
+    }
+  } finally {
+    ROWS.length = offset
+  }
+})
+
 test("错误事件：翻页筛出失败请求，报错里的邮箱打码", async () => {
   const r = await call("/api/errors?period=today")
   assert.equal(r.status, 200)

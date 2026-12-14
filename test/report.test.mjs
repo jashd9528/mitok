@@ -24,6 +24,30 @@ test("normalizeModelId：去掉多级供应商前缀与日期后缀", () => {
   assert.equal(normalizeModelId("anyrouter/gemini-4-carbon[1M]"), "gemini-4-carbon")
 })
 
+test("模型身份：渠道标签和 thinking 模式不影响指纹排名", () => {
+  const gemini = ranked([["gemini-4-neon", "gemini"], ["gemini-4-carbon", "gemini"]])
+  assert.equal(verdictOf("gemai/[测试]gemini-4-neon", gemini).kind, "match")
+  assert.equal(verdictOf("[满血C]gemini-4-neon", gemini).kind, "match")
+  assert.equal(verdictOf("[福利]gemini-4-carbon", gemini).claimedRank, 2)
+  assert.equal(verdictOf("[测试]gemini-4-neon-thinking", gemini).kind, "match")
+})
+
+test("模型身份：指纹排名和报告区分同一型号的不同日期", () => {
+  const opus = "claude-opus-5-5"
+  const snapshots = ranked([[opus + "-20261001", "claude"], [opus + "-20261002", "claude"]])
+  assert.equal(verdictOf(opus + "-thinking", snapshots).kind, "match")
+  const claimed = "group/[限时福利]" + opus + "-thinking-2026-10-02"
+  const verdict = verdictOf(claimed, snapshots)
+  assert.equal(verdict.claimedRank, 2)
+  const data = { analysis: snapshots, bank: { models: 2 }, completed_rounds: 1, requested_rounds: 1 }
+  const text = formatReport({ data, elapsedMs: 100 }, {
+    claimed, verdict, host: "localhost", protocol: "chat", lmfpdVersion: "test",
+    bank: { source: "测试", builtAt: "2026-10-02" },
+  })
+  assert.doesNotMatch(text, /1\. claude-opus-5-5-20261001 .*← 所填模型/)
+  assert.match(text, /2\. claude-opus-5-5-20261002 .*← 所填模型/)
+})
+
 test("verdictOf：按所填模型在排名中的位置与家族判定", () => {
   assert.equal(verdictOf("openrouter/anthropic/claude-haiku-5.5", analysis).kind, "match")
   assert.equal(verdictOf("claude-opus-5.5", analysis).kind, "likely")

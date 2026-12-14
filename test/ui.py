@@ -44,6 +44,7 @@ verdicts = iter(["match", "likely", "likely", "uncertain", "unlisted", "inconclu
                  "family", "mismatch", "failure", "match", "match", "pending"])
 detections = []
 pending = []
+pending_icons = []
 service = "/_magpie/plugin/test/_magpie/service"
 panel_token = "fixture-initial"
 documents = []
@@ -89,6 +90,10 @@ def handle(route):
         return route.fulfill(status=401, json=error, headers=cors)
     if path == "/api/session":
         return route.fulfill(json={"ok": True}, headers=cors)
+    if path == "/api/provider-icon":
+        assert parse_qs(url.query) == {"provider": ["bitwiseplus"]}
+        pending_icons.append((route, cors))
+        return
     if path == "/api/detect":
         kind = next(verdicts)
         detections.append(kind)
@@ -109,6 +114,7 @@ def handle(route):
         ranking = [dict(model=m, probability=p if probability else None) for m, p in zip(names, [0.9, 0.08, 0.02])]
         return route.fulfill(json=dict(kind=kind, label=kind, text="候选排名", top="model-a", claimedRank=rank,
                                        ranking=ranking, used=2 if probability is None else 3,
+                                       retryId="partial-2" if kind == "uncertain" else None,
                                        probability=probability, elapsedMs=1400, model=model))
     if req.method != "GET":
         body = req.post_data_json if req.post_data else None
@@ -733,15 +739,18 @@ with sync_playwright() as pw:
         choose(page.get_by_label("筛选：启用状态"), "unknown")
         expect(page.locator(".account:visible")).to_have_count(1)
         expect(page.locator(".account:visible")).to_contain_text("状态未知")
-        data["/api/providers"]["providers"].append(dict(id="generic", name="Generic", iconUrl=None, errors=0))
+        data["/api/providers"]["providers"].append(dict(id="agentrouter", name="AgentRouter", iconUrl=None, errors=0))
         switch("providers")
         expect(page.locator(".provider:visible")).to_have_count(2)
-        expect(page.locator(".provider").last.locator(".provider-icon svg")).to_be_visible()
+        badge = page.locator(".provider").last.locator(".provider-icon")
+        expect(badge).to_have_text("AR")
+        color = badge.evaluate("el => getComputedStyle(el).backgroundColor")
         data["/api/providers"]["providers"][-1]["iconUrl"] = "data:image/png;base64,AAAA"
         page.locator("#reload").click()
         expect(page.locator("#reload")).not_to_have_class(re.compile("spin"))
-        expect(page.locator(".provider").last.locator(".provider-icon svg")).to_be_visible()
-        expect(page.locator(".provider").last.locator(".provider-icon img")).to_have_count(0)
+        expect(badge).to_have_text("AR")
+        expect(badge.locator("img")).to_have_count(0)
+        expect(badge).to_have_css("background-color", color)
         menu.click()
         page.get_by_text("仅看有失败的供应商").click()
         expect(chips).to_contain_text("有失败")
@@ -847,5 +856,48 @@ with sync_playwright() as pw:
         assert len(documents) == before + 2 and len(actions) == writes
         assert not errors, errors
         print("PASS same-session recovery: retry read without reload; unsaved price retained")
+
+        # 沙盒内只请求 Magpie Web 子目录的已鉴权接口，图标下载不阻塞卡片。
+        data["/api/providers"]["providers"] = [
+            dict(id=name.lower().replace(" ", "-"), name=name, hasFavicon=name == "bitwiseplus")
+            for name in ("AgentRouter", "AGI", "ark717", "AWS Quick", "月城公益站", "bitwiseplus")]
+        page.goto("http://magpie.localhost/host")
+        with page.expect_request(lambda r: r.method == "GET" and "/api/provider-icon?" in r.url):
+            frame.locator("[data-tab=providers]").click()
+        marks = frame.locator(".provider-icon")
+        expect(marks).to_have_count(6)
+        expect(marks.last).to_have_text("B")
+        route, cors = pending_icons.pop()
+        route.fulfill(json={"iconUrl": "/provider-icons/newapi-color.svg"}, headers=cors)
+        expect(marks.last.locator("img")).to_be_visible()
+        assert marks.last.locator("img").evaluate("el => el.naturalWidth > 0")
+        assert marks.all_text_contents()[:5] == ["AR", "AG", "A7", "AQ", "月城"]
+        assert len(set(marks.evaluate_all("els => els.slice(0,5).map(el => getComputedStyle(el).backgroundColor)"))) >= 4
+        assert not errors, errors
+        print("PASS logos: stable monograms, broken images and authenticated Web favicon")
+
+        # 仅在用户点击补测时复用本次记录；补测前不因 5 秒自动收起而丢失入口。
+        verdicts = iter(["uncertain", "match"])
+        data["/api/providers"] = {"providers": [dict(id="lab", name="Lab", errors=0)]}
+        page.goto("http://mitok.localhost/?theme=dark")
+        page.get_by_role("tab", name="供应商").click()
+        page.get_by_text("获取模型", exact=True).click()
+        before = len(detections)
+        with page.expect_request("**/api/detect") as first:
+            page.get_by_text("测试", exact=True).click()
+        assert first.value.post_data_json == {"model": "lab/model-a"}
+        fill = page.get_by_role("button", name="补测 1 份（新增 1 次请求）")
+        expect(fill).to_be_visible()
+        page.clock.fast_forward(6000)
+        expect(fill).to_be_visible()
+        expect(page.locator(".verdict .meter")).to_have_count(0)
+        assert len(detections) == before + 1
+        with page.expect_request("**/api/detect") as extra:
+            fill.click()
+        assert extra.value.post_data_json == {"model": "lab/model-a", "retryId": "partial-2"}
+        expect(page.locator(".verdict-head")).to_have_attribute("data-kind", "match")
+        expect(fill).to_have_count(0)
+        assert len(detections) == before + 2 and not errors, errors
+        print("PASS detection: manual top-up only, retained partial ranking, calibrated result")
     finally:
         browser.close()

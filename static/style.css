@@ -165,7 +165,12 @@ td:first-child { color: var(--fg); }
 .inactive { color: var(--muted); }
 .provider-icon { display: grid; place-items: center; flex: none; width: 42px; height: 42px; border-radius: 12px; color: var(--accent); background: color-mix(in srgb, currentColor 10%, var(--solid)); font-size: 20px; font-weight: 650; }
 .provider-icon:has(img) { background: #fff; }
-.provider-icon img, .provider-icon svg { width: 26px; height: 26px; object-fit: contain; }
+.provider-icon img { width: 26px; height: 26px; object-fit: contain; }
+.provider-heading .provider-icon:not(:has(img)) {
+  color: light-dark(hsl(var(--hue) 68% 24%), hsl(var(--hue) 80% 80%));
+  background: light-dark(hsl(var(--hue) 74% 92%), hsl(var(--hue) 44% 21%));
+  font-size: 16px; font-weight: 700;
+}
 .provider-icon[data-brand="anthropic"], .provider-icon[data-brand="claude"] { color: light-dark(#a34e2a, #f5a981); }
 .provider-icon[data-brand="google"], .provider-icon[data-brand="gemini"], .provider-icon[data-brand="deepseek"] { color: light-dark(#2259a1, #8bbafb); }
 .provider-icon[data-brand="qwen"] { color: light-dark(#6e49ba, #bfabff); }

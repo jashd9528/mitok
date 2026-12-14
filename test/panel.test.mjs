@@ -1,6 +1,8 @@
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import http from "node:http"
+import https from "node:https"
+import { Readable } from "node:stream"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
@@ -39,6 +41,7 @@ const USAGE = {
 // 假 magpie 网关：明细按 offset/limit 翻页，记下收到的 Authorization
 const seen = []
 const detectionRequests = []
+const partialRequests = []
 const gw = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x")
   seen.push(req.headers.authorization)
@@ -50,6 +53,17 @@ const gw = http.createServer((req, res) => {
   if (url.pathname === "/v1/chat/completions") {
     const samples = JSON.parse(fs.readFileSync(new URL("../lib/selftest-samples.json", import.meta.url), "utf8"))
     const content = samples.map((s) => s.text).join(", ")
+    if (req.headers.authorization === "Bearer partial-fixture") {
+      let body = ""
+      req.on("data", (chunk) => { body += chunk })
+      req.on("end", () => {
+        const { model, stream } = JSON.parse(body)
+        partialRequests.push({ model, stream })
+        const text = partialRequests.length === 3 ? "1, 2, 3" : content
+        json({ choices: [{ message: { content: text }, finish_reason: "stop" }] })
+      })
+      return
+    }
     detectionRequests.push(url.pathname)
     req.resume()
     res.writeHead(200, { "content-type": "text/event-stream" })
@@ -383,6 +397,53 @@ test("供应商图标：按宿主配置显示自定义图片，文件缺失、�
   assert.equal((await call(`/provider-icons/${file}`, { target })).status, 404)
 })
 
+test("供应商图标：个人选择优先，插件缓存、品牌库与站点按需补齐，不公开来源", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-logos-"))
+  const target = await startPanel({ port: 0, gateway: `http://127.0.0.1:${gwPort}`, dir: home, magpie: FAKE_CLI })
+  servers.push(target.server)
+  const png = fs.readFileSync(new URL("../lib/provider-icons/zcode.png", import.meta.url))
+  const hash = (data, n) => createHash("sha256").update(data).digest("hex").slice(0, n)
+  const file = hash(png, 16) + ".png"
+  fs.mkdirSync(path.join(home, "icons"))
+  fs.writeFileSync(path.join(home, "icons", file), png)
+  const source = "https://cdn.example.com/plugin-logo.png"
+  fs.writeFileSync(path.join(home, "plugin-providers.json"), JSON.stringify([{ id: "p1", icon: source }, { id: "p3", icon: source }]))
+  fs.writeFileSync(path.join(home, "plugin-icons.json"), JSON.stringify({ [hash(source, 32)]: "file:" + file }))
+  const config = path.join(home, "providers.json")
+  const get = t.mock.method(https, "get", (options, receive) => {
+    const res = Object.assign(Readable.from([png]), { statusCode: 200, headers: {} })
+    queueMicrotask(() => receive(res))
+    return res
+  })
+  fs.writeFileSync(config, JSON.stringify({ providers: [
+    { id: "p1" }, { id: "p3", icon: "bedrock-color" },
+    { id: "newapi", icon: "generic", chat: "https://example.com/private-path?secret=not-for-client" },
+  ] }))
+  const reply = await call("/api/providers", { target })
+  const byId = Object.fromEntries(reply.json.providers.map((p) => [p.id, p]))
+  assert.equal(byId.p1.iconUrl, `data:image/png;base64,${png.toString("base64")}`)
+  assert.equal(byId.p3.iconUrl, "/provider-icons/bedrock-color.svg")
+  assert.equal(byId.newapi.hasFavicon, true)
+  assert.doesNotMatch(reply.text, /example\.com|private-path|not-for-client/)
+  assert.equal((await call("/api/provider-icon?provider=p1", { target })).status, 404)
+  assert.equal((await call("/api/provider-icon?provider=unknown&url=https://example.com", { target })).status, 404)
+  assert.equal((await call("/api/provider-icon?provider=newapi", { target, headers: { authorization: undefined } })).status, 401)
+  assert.equal(get.mock.callCount(), 0)
+  const fetched = await call("/api/provider-icon?provider=newapi&url=https://unrelated.example.org", { target })
+  assert.equal(fetched.json.iconUrl, byId.p1.iconUrl)
+  const [request] = get.mock.calls[0].arguments
+  assert.deepEqual([request.hostname, request.path, request.headers], ["example.com", "/favicon.ico", undefined])
+  const cached = (await call("/api/providers", { target })).json.providers.find((p) => p.id === "newapi")
+  assert.equal(cached.iconUrl, fetched.json.iconUrl)
+  assert.equal(cached.hasFavicon, undefined)
+  assert.equal(get.mock.callCount(), 1)
+  fs.writeFileSync(config, JSON.stringify({ providers: [{ id: "p1", icon: "openrouter" }, { id: "p3", icon: "file:" + file }] }))
+  const updated = (await call("/api/providers", { target })).json.providers
+  assert.equal(updated.find((p) => p.id === "p1").iconUrl, "/provider-icons/openrouter.svg")
+  assert.equal(updated.find((p) => p.id === "p3").iconUrl, byId.p1.iconUrl)
+  assert.equal((await call("/api/provider-icon?provider=newapi", { target })).status, 404)
+})
+
 test("供应商指纹检测：后台检查参考库，更新失败不阻塞本地评分", async () => {
   const gateway = `http://127.0.0.1:${gwPort}`
   const target = await startPanel({ port: 0, gateway, dir, lmfpd: findLmfpd(import.meta.dirname), magpie: FAKE_CLI })
@@ -399,6 +460,38 @@ test("供应商指纹检测：后台检查参考库，更新失败不阻塞本�
     if (old === undefined) delete process.env.MITOK_DATA_SOURCES
     else process.env.MITOK_DATA_SOURCES = old
   }
+})
+
+test("供应商指纹补测：只请求缺少的样本，原样传递模型，离线合并校准，拒绝错用或重放", async () => {
+  const target = await startPanel({ port: 0, gateway: `http://127.0.0.1:${gwPort}`, gatewayKey: "partial-fixture", lmfpd: findLmfpd(import.meta.dirname) })
+  servers.push(target.server)
+  const model = "pirouter/openai/gpt-6.2-astra-free"
+  const detect = (body) => call("/api/detect", { target, method: "POST", body: JSON.stringify(body) })
+  assert.equal((await detect({ model: "p/a,p/b" })).status, 400)
+  const partial = await detect({ model })
+  assert.equal(partial.status, 200)
+  assert.equal(partial.json.kind, "uncertain")
+  assert.equal(partial.json.used, 2)
+  assert.match(partial.json.text, /有效数字不足/)
+  assert.equal(partial.json.probability, null)
+  assert.ok(partial.json.ranking.every((r) => r.probability === null))
+  assert.doesNotMatch(partial.text, /expected_count|rawText|partial-fixture/)
+  const { retryId } = partial.json
+  assert.ok(retryId)
+  assert.equal(partialRequests.length, 3)
+  assert.equal((await detect({ model: "other/gpt-6.2-astra-free", retryId })).status, 409)
+  assert.equal((await detect({ model, retryId: "stale" })).status, 409)
+  const retry = detect({ model, retryId })
+  const duplicate = detect({ model, retryId })
+  const replies = await Promise.all([retry, duplicate])
+  assert.deepEqual(replies.map((r) => r.status).sort(), [200, 409])
+  const full = replies.find((r) => r.status === 200).json
+  assert.equal(full.used, 3)
+  assert.equal(typeof full.probability, "number")
+  assert.equal(full.retryId, undefined)
+  assert.equal((await detect({ model, retryId })).status, 409)
+  assert.equal(partialRequests.length, 4)
+  assert.ok(partialRequests.every((r) => r.model === model && r.stream === false))
 })
 
 test("API Key 管理：经 magpie 命令行新建、设额度/并发/路由、重置、备注、删除", async () => {

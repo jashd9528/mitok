@@ -24,7 +24,33 @@ test("runDetection：超过整段预算立即返回，不等子进程自己退�
   assert.ok(res.elapsedMs < 2000)
 })
 
-// 以下两条使用真实安装的 lmfpd，是自动同步上游时的兼容性闸门：CLI 参数或 JSON 结构变了就会失败
+// 以下测试使用真实安装的 lmfpd，是自动同步上游时的兼容性闸门：CLI 参数或 JSON 结构变了就会失败
+test("面板单份超时：第三份 JSON 响应卡住时前两份照常评分，不触发整段中止", async () => {
+  const text = JSON.parse(fs.readFileSync(samplesFile, "utf8")).map((s) => s.text).join(", ")
+  let count = 0
+  const server = http.createServer((req, res) => {
+    req.resume()
+    res.writeHead(200, { "content-type": "application/json" })
+    if (++count === 3) return res.write("{")
+    res.end(JSON.stringify({ choices: [{ message: { content: text }, finish_reason: "stop" }] }))
+  })
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  try {
+    const result = await runDetection({
+      bin: lmfpd.bin, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "local-test",
+      model: "gpt-6.3-astra", protocol: "chat", rounds: 1, jsonTimeoutSec: 1, deadlineMs: 60_000,
+    })
+    assert.equal(result.ok, true, result.error)
+    assert.equal(count, 3)
+    assert.equal(result.data.analysis.used_outputs, 2)
+    assert.equal(result.data.request.stream, false)
+    assert.match(result.data.rounds[0].samples.find((s) => s.error).error, /timed out/i)
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
+})
+
 test("上游 lmfpd 离线评分：JSON 结构与随包参考库一致", () => {
   const out = execFileSync(process.execPath, [lmfpd.bin, "detect", "--input", samplesFile, "--json", "--no-update-check"], { encoding: "utf8" })
   const data = JSON.parse(out)

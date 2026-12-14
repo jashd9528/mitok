@@ -322,7 +322,7 @@ function providerTester(p) {
     out.replaceChildren(node)
     item.hidden = false
   }
-  // 每步都要几秒到一分钟，期间三个控件都锁住
+  // 获取或检测期间锁住控件，避免重复发送或切换模型。
   const hold = (on) => {
     fetchBtn.disabled = pick.disabled = testBtn.disabled = on
   }
@@ -354,17 +354,19 @@ function providerTester(p) {
       fetchBtn.classList.remove("busy")
     }
   })
-  testBtn.addEventListener("click", async () => {
+  const detect = async (previous) => {
     const model = pick.value
+    const count = previous ? 3 - previous.used : 3
+    const action = previous ? "补测" : "检测"
     const started = Date.now()
     hold(true)
     testBtn.classList.add("busy")
-    testBtn.textContent = "检测中"
-    const tick = setInterval(() => (testBtn.textContent = `检测中 ${Math.round((Date.now() - started) / 1000)}s`), 1000)
-    say(h("p", { class: "hint" }, `正在对 ${model} 跑指纹检测：3 个生成请求，约半分钟到一分钟。`))
+    testBtn.textContent = action + "中"
+    const tick = setInterval(() => (testBtn.textContent = `${action}中 ${Math.round((Date.now() - started) / 1000)}s`), 1000)
+    say(h("p", { class: "hint" }, `正在${action} ${model}：${count} 个生成请求。单份最多等待 180 秒，慢请求不影响已完成的回答。`))
     let result
     try {
-      result = await api("/api/detect", { method: "POST", body: JSON.stringify({ model }) })
+      result = await api("/api/detect", { method: "POST", body: JSON.stringify({ model, retryId: previous?.retryId }) })
     } catch (e) {
       result = { kind: "inconclusive", label: "检测失败", text: e.message }
     } finally {
@@ -377,12 +379,19 @@ function providerTester(p) {
     showVerdict(out, model, result, () => {
       toggle.hidden = false
       setExpanded(true)
+      if (result.retryId) return
       foldTimer = setTimeout(() => {
         setExpanded(false)
         if (item.isConnected && filters.providers.verdict) currentUI.filter(filters.providers)
       }, 5000)
     })
-  })
+    if (result.retryId) {
+      const missing = 3 - result.used
+      out.append(h("button", { class: "mini", type: "button", onclick: () => detect(result) },
+        `补测 ${missing} 份（新增 ${missing} 次请求）`), h("small", { class: "hint" }, "有效回答保留 10 分钟。补测只请求缺少的份数，不会自动扣费重试。"))
+    }
+  }
+  testBtn.addEventListener("click", () => detect())
   return [h("div", { class: "provider-tools" }, fetchBtn, pick, testBtn, toggle), item]
 }
 
@@ -768,12 +777,29 @@ document.addEventListener("click", (event) => {
   if (!pageMenu.contains(event.target)) pageMenu.open = false
 })
 
-function providerMark(id, iconUrl) {
-  // 排行只提供 ID。供应商卡片使用本地图标，未收录的图标显示通用立方体。
-  const cube = () => icon("M12 2 3 7v10l9 5 9-5V7L12 2Z", "m3 7 9 5 9-5M12 12v10")
-  const mark = iconUrl === undefined ? (Array.from(id)[0] || "·").toUpperCase()
-    : iconUrl ? h("img", { src: serviceUrl(iconUrl), alt: "", onerror: (event) => event.target.replaceWith(cube()) }) : cube()
-  return h("span", { class: "provider-icon", "data-brand": id.toLowerCase(), "aria-hidden": "true" }, mark)
+function providerMark(id, provider) {
+  const mark = h("span", { class: "provider-icon", "data-brand": id.toLowerCase(), "aria-hidden": "true" })
+  const initial = (Array.from(id)[0] || "·").toUpperCase()
+  if (!provider) { // 排行只提供 ID，保留原来的单字母。
+    mark.textContent = initial
+    return mark
+  }
+  // 按单词、驼峰、数字和汉字取缩写；改显示名、排序或刷新都不改变颜色。
+  const words = (provider.name || id).match(/[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+|[\p{L}\p{N}]/gu) ?? []
+  const initials = words.length === 1 && /^[A-Z]+$/.test(words[0]) ? words[0].slice(0, 2)
+    : words.slice(0, 2).map((word) => Array.from(word)[0]).join("")
+  mark.textContent = initials.toUpperCase() || initial
+  let hue = 0
+  for (const char of id) hue = (hue * 29 + char.codePointAt(0)) % 360
+  setVars(mark, { "--hue": hue })
+
+  // 只在图片确实加载成功后替换缩写，下载失败或图片损坏都不影响卡片。
+  const show = (url) => {
+    if (url) h("img", { alt: "", onload: (event) => mark.replaceChildren(event.target), src: serviceUrl(url) })
+  }
+  if (provider.iconUrl) show(provider.iconUrl)
+  else if (provider.hasFavicon) api(`/api/provider-icon?provider=${encodeURIComponent(id)}`).then((d) => show(d.iconUrl), () => {})
+  return mark
 }
 
 const PAGES = {
@@ -1115,7 +1141,7 @@ const PAGES = {
     const grid = h("div", { class: "providers" }, d.providers.map((p) =>
       h("article", { class: "glass provider" },
         h("div", { class: "provider-heading" },
-          providerMark(p.id, p.iconUrl ?? null),
+          providerMark(p.id, p),
           h("div", {}, h("b", {}, p.name), h("small", {}, p.id)),
           h("span", { class: p.enabled ? "enabled" : "inactive" }, p.enabled ? [icon("M5 12l4 4L19 6"), `已启用 ${num(p.enabled)}`] : "未启用"),
         ),
@@ -1145,7 +1171,7 @@ const PAGES = {
     }
     return [
       h("h3", {}, "供应商", count),
-      h("p", { class: "hint" }, "从 Magpie 获取模型后可测试指纹。每次测试会发送 3 个生成请求，约需 30–60 秒，并消耗少量模型额度。"),
+      h("p", { class: "hint" }, "每次测试发送 3 个生成请求并消耗模型额度。慢模型最多等待 4 分钟；回答不足时可只补测缺少的份数。"),
       grid, empty,
     ]
   },

@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { normalizeModelId, verdictOf, formatReport } from "../lib/report.mjs"
+import { normalizeModelId, sameModel, verdictOf, formatReport } from "../lib/report.mjs"
 
 const ranked = (models, extra = {}) => ({
   prediction: models[0][0],
@@ -32,6 +32,26 @@ test("模型身份：渠道标签和 thinking 模式不影响指纹排名", () =
   assert.equal(verdictOf("[测试]gemini-4-neon-thinking", gemini).kind, "match")
 })
 
+test("模型身份：免费渠道、DeepSeek 仓库名和版本分隔符不改变型号，1017 仍按真实名次展示", () => {
+  const gpt = ranked([["gpt-6.2-astra", "gpt"], ["gpt-6.3-astra", "gpt"]])
+  assert.equal(verdictOf("pirouter/openai/gpt-6.2-astra-free", gpt).kind, "match")
+  assert.ok(sameModel("openai/gpt-6.2-astra:free", "gpt-6.2-astra"))
+  assert.ok(!sameModel("gpt-6.2-astra-free", "gpt-6.3-astra"))
+  const claimed = "packet/deepseek-ai-deepseek-v4-1-flash-1017"
+  const flash = ranked([["deepseek-v4.1-flash", "deepseek"], ["deepseek-v4.1-flash-1017", "deepseek"], ["deepseek-v4-flash-0731", "deepseek"]])
+  const verdict = verdictOf(claimed, flash)
+  assert.equal(verdict.kind, "likely")
+  assert.equal(verdict.claimedRank, 2)
+  assert.ok(sameModel(claimed, "DeepSeek-V4.1-Flash-1017"))
+  assert.ok(!sameModel(claimed, "deepseek-v4.1-flash-0731"))
+  assert.ok(!sameModel("deepseek-ai-deepseek-v4-1-flash", "deepseek-v4.1-pro"))
+  assert.equal(verdictOf("deepseek-v4-1-flash-1118", flash).kind, "unlisted")
+  const text = formatReport({ data: { analysis: flash, bank: { models: 3 }, completed_rounds: 1, requested_rounds: 1 }, elapsedMs: 100 }, {
+    claimed, verdict, host: "localhost", protocol: "chat", lmfpdVersion: "test", bank: { source: "测试", builtAt: "2026-12-14" },
+  })
+  assert.match(text, /2\. deepseek-v4\.1-flash-1017 .*← 所填模型/)
+})
+
 test("模型身份：指纹排名和报告区分同一型号的不同日期", () => {
   const opus = "claude-opus-5-5"
   const snapshots = ranked([[opus + "-20261001", "claude"], [opus + "-20261002", "claude"]])
@@ -61,6 +81,8 @@ test("verdictOf：按所填模型在排名中的位置与家族判定", () => {
 })
 
 test("verdictOf：样本不足、未校准或并列时只展示候选", () => {
+  assert.match(verdictOf("claude-haiku-5.5", { ...analysis, used_outputs: 2 }).text, /2\/3/)
+  assert.doesNotMatch(verdictOf("claude-haiku-5.5", { ...analysis, probability_status: "uncalibrated" }).text, /回答不足/)
   for (const extra of [
     { used_outputs: 2 },
     { probability_status: "uncalibrated" },

@@ -45,6 +45,10 @@ verdicts = iter(["match", "likely", "likely", "uncertain", "unlisted", "inconclu
 detections = []
 pending = []
 service = "/_magpie/plugin/test/_magpie/service"
+panel_token = "fixture-initial"
+documents = []
+rejected = []
+forced_401 = None
 
 
 def handle(route):
@@ -67,11 +71,19 @@ def handle(route):
         path = path.removeprefix(service)
     if path in assets:
         file, mime = assets[path]
-        return route.fulfill(body=(root / file).read_bytes(), content_type=mime + "; charset=utf-8")
+        body = (root / file).read_bytes()
+        if path == "/":
+            documents.append(req.url)
+            body = body.replace(b"__MITOK_TOKEN__", panel_token.encode())
+        return route.fulfill(body=body, content_type=mime + "; charset=utf-8")
     cors = {"Access-Control-Allow-Origin": "null", "Access-Control-Allow-Headers": "Authorization, Content-Type",
             "Access-Control-Allow-Methods": "GET, PUT, POST, DELETE"}
     if req.method == "OPTIONS":
         return route.fulfill(status=204, headers=cors)
+    if forced_401 or req.headers.get("authorization") != "Bearer " + panel_token:
+        rejected.append((req.method, path))
+        error = forced_401 or {"code": "PANEL_SESSION_EXPIRED", "error": "面板会话已过期"}
+        return route.fulfill(status=401, json=error, headers=cors)
     if path == "/api/detect":
         kind = next(verdicts)
         detections.append(kind)
@@ -166,9 +178,32 @@ with sync_playwright() as pw:
         expect(frame.get_by_text("已复制", exact=True)).to_be_visible()
         assert frame.locator("body").evaluate("() => window.copied") == frame.get_by_label("导出内容").input_value()
         frame.get_by_text("关闭", exact=True).click()
+        frame.locator('[data-period="7d"]').click()
+        expect(frame.locator(".card:not(.sk)")).to_have_count(4)
+        frame.locator("#privacy").click()
+        choose(frame.locator("#auto-refresh"), "300")
+        panel_token = "fixture-updated"
         frame.locator('[data-tab="overview"]').press("Home")
         expect(frame.locator(".keys")).to_be_visible()
         expect(frame.locator('[data-tab="keys"]')).to_have_attribute("aria-selected", "true")
+        expect(frame.locator("#privacy")).to_have_attribute("aria-pressed", "true")
+        expect(frame.locator("#auto-refresh")).to_have_value("300")
+        assert queries[-1] == ("/api/keys", {"period": ["7d"]})
+        assert rejected == [("GET", "/api/keys")] and documents == ["http://mitok.localhost/?theme=dark"] * 2
+        frame.locator("#privacy").click()
+        frame.get_by_text("+ 新建 Key", exact=True).click()
+        draft = frame.locator("dialog")
+        draft.get_by_label("名称").fill("not-submitted")
+        panel_token = "fixture-restarted"
+        draft.get_by_text("创建", exact=True).click()
+        expect(draft.locator(".error")).to_contain_text("重新连接")
+        expect(draft.get_by_label("名称")).to_have_value("not-submitted")
+        assert len(documents) == 2 and rejected[1:] == [("POST", "/api/keys")] and not actions
+        draft.get_by_text("关闭", exact=True).click()
+        frame.locator("#reload").click()
+        expect(frame.locator(".keys")).to_be_visible()
+        assert len(documents) == 3 and not actions
+        print("PASS panel update: sandbox reconnect restores tab, period, privacy and refresh; no write replay")
         # Magpie 的 iframe 只有 allow-scripts，浏览器会拦截原生表单提交。
         data["/api/requests"] = dict(scanned=3, total=3, rows=[dict(event, provider=p) for p in ("relayfor", "CPA", "Lab")])
         frame.locator("[data-tab=requests]").click()
@@ -278,6 +313,21 @@ with sync_playwright() as pw:
         expect(frame.locator(".provider:visible")).to_have_count(1)
         assert not errors, errors
         print("PASS Magpie Web: service-relative API, icon, filter and clear")
+        before = len(documents)
+        forced_401 = {"error": "其他认证错误"}
+        frame.locator("[data-tab=keys]").click()
+        expect(frame.locator("#view .error")).to_contain_text("其他认证错误")
+        assert len(documents) == before
+        forced_401 = {"code": "PANEL_SESSION_EXPIRED", "error": "面板会话已过期"}
+        frame.locator("#reload").click()
+        retry = frame.get_by_role("button", name="重新连接", exact=True)
+        expect(retry).to_be_visible()
+        assert len(documents) == before + 1 and documents[-1] == documents[-2]
+        forced_401 = None
+        retry.click()
+        expect(frame.locator(".keys")).to_be_visible()
+        assert len(documents) == before + 2
+        print("PASS Magpie Web reconnect: unrelated 401 untouched, one automatic reload, manual recovery")
         page.clock.install(time=datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc))
         page.set_viewport_size({"width": 1440, "height": 900})
         page.goto("http://mitok.localhost/?theme=light")

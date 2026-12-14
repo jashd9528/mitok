@@ -29,9 +29,14 @@ function h(tag, props = {}, ...children) {
 // 桌面版的服务在根目录，Magpie Web 通过子目录代理。自定义图标的 data: 地址保持原样。
 const serviceUrl = (url) => url.startsWith("/") ? "." + url : url
 
+class PanelSessionExpired extends Error {}
+
 async function api(url, init = {}) {
   const res = await fetch(serviceUrl(url), { ...init, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" } })
   const body = await res.json()
+  if (res.status === 401 && body.code === "PANEL_SESSION_EXPIRED") {
+    throw new PanelSessionExpired("面板会话已过期。请先保留输入内容，点击右上角刷新重新连接后再试。")
+  }
   if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
   return body
 }
@@ -706,6 +711,7 @@ privacy.addEventListener("click", () => {
 // 定时刷新只读视图，不打断编辑、正在进行的检测或已展开的分页。
 function scheduleRefresh() {
   clearTimeout(refreshTimer)
+  if (reconnecting()) return
   if (auto.hidden || !Number(auto.value) || document.hidden || reloadEl.classList.contains("spin")) return
   refreshTimer = setTimeout(() => {
     if (pageMenu.open || !filterPanel.hidden || view.querySelector(".busy, .tester:not([hidden]), .provider-tools select:not([hidden]), .more[data-loaded]")) {
@@ -1141,6 +1147,7 @@ const PAGES = {
       // magpie 没开时读不到模型列表，价格表照样能改，模型名手填
       api("/api/models").then((r) => r.models, (e) => e),
     ])
+    if (models instanceof PanelSessionExpired) throw models
     const body = h("tbody")
     const addRow = (model = "", price = {}) => {
       const name = h("input", { list: "mitok-models", placeholder: "选择或输入模型", "aria-label": "模型" })
@@ -1212,6 +1219,14 @@ const TABS = [
   ["settings", "设置", "M3 6h3m4 0h11M3 18h11m4 0h3M10 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0M18 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0"],
 ]
 
+// 沙盒重载时会丢失 history.state。片段只带视图选项，不带口令、筛选或表单内容。
+const reconnecting = () => location.hash.startsWith("#mitok=")
+function reconnect() {
+  const state = new URLSearchParams({ mitok: tab, period, auto: auto.value, masked: privacy.getAttribute("aria-pressed") })
+  history.replaceState(null, "", "#" + state)
+  location.reload()
+}
+
 async function render({ keepFilters = false } = {}) {
   const mine = ++seq
   const ui = {}
@@ -1241,9 +1256,21 @@ async function render({ keepFilters = false } = {}) {
     ui.filter?.(filters[tab])
     currentUI = ui
     drawMenu()
+    if (reconnecting()) history.replaceState(null, "", location.href.split("#")[0])
   } catch (e) {
     if (mine !== seq) return
     currentUI = {}
+    // 只有页面读取失败时自动重载一次，写操作和模型检测不重放。
+    if (e instanceof PanelSessionExpired) {
+      if (reconnecting()) {
+        view.replaceChildren(h("p", { class: "glass", role: "alert" }, "暂时未能恢复面板连接。 ",
+          h("button", { class: "mini primary", onclick: reconnect }, "重新连接")))
+      } else {
+        view.replaceChildren(h("p", { class: "glass", role: "status" }, "面板已更新，正在重新连接…"))
+        reconnect()
+      }
+      return
+    }
     view.replaceChildren(h("p", { class: "glass error" }, `读取失败：${e.message}`))
   } finally {
     if (mine === seq) {
@@ -1281,5 +1308,13 @@ for (const button of periodEl.children) {
     render()
   })
 }
-reloadEl.addEventListener("click", render)
+reloadEl.addEventListener("click", () => reconnecting() ? reconnect() : render())
+if (reconnecting()) {
+  const resume = new URLSearchParams(location.hash.slice(1))
+  if (TABS.some(([id]) => id === resume.get("mitok"))) tab = resume.get("mitok")
+  if (["today", "7d", "30d"].includes(resume.get("period"))) period = resume.get("period")
+  auto.value = resume.get("auto") || "0"
+  auto.classList.toggle("active", auto.value !== "0")
+  if (resume.get("masked") === "true") privacy.click()
+}
 render()
